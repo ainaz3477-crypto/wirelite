@@ -19,13 +19,7 @@
 //! * **Нет аллокаций в горячем пути.** `BatchBuffer` и scratch-буфер
 //!   живут дольше одной операции.
 
-use wirelite_crypto::aead::{Aead, Key, KeyInit, Nonce};
-
-/// AEAD, которым шифруется транспортный пакет.
-///
-/// Обёртка нужна, чтобы `seal_packet`/`open_packet` работали с любым
-/// примитивом, выбранным по железу, а не с зашитым в код ChaCha20.
-type TransportAead = wirelite_crypto::aead::ChaCha20Poly1305;
+use wirelite_crypto::aead::{Aead, AeadKind, Key, KeyInit, Nonce, default_aead};
 use wirelite_crypto::{KEY_LEN, TAG_LEN, TRANSPORT_HEADER_LEN};
 use wirelite_proto::camouflage::{Camouflage, SizeClass};
 
@@ -58,11 +52,13 @@ impl BatchBuffer {
         Self { packets, next: 0 }
     }
 
-    /// Возвращает свободный слот под пакет длиной `len`.
+    /// Возвращает индекс свободного слота под пакет длиной `len`.
     ///
-    /// Счётчик nonce намеренно **не** выдаётся здесь: он принадлежит
-    /// сессии, а не буферу. Иначе при нескольких сессиях в одном буфере
-    /// счётчики разъедутся, и пакеты получат повторяющиеся nonce.
+    /// `len` — только подсказка для `reserve`, слот возвращается пустым:
+    /// заполняет его `seal_into`, а не вызывающий. Счётчик nonce намеренно
+    /// **не** выдаётся здесь: он принадлежит сессии, а не буферу. Иначе
+    /// при нескольких сессиях в одном буфере счётчики разъедутся,
+    /// и пакеты получат повторяющиеся nonce.
     ///
     /// # Panics
     /// Паникует, если батч переполнен. Это ошибка вызывающего кода —
@@ -208,6 +204,9 @@ pub struct Session {
     sending: Key,
     /// Ключ получения.
     receiving: Key,
+    /// Какой AEAD использовать. Выбирается по железу (`default_aead`),
+    /// а не зашивается в код: иначе бенчмарк из DESIGN §4 врёт.
+    aead: AeadKind,
     /// Соль для наших nonce.
     salt: [u8; 8],
     /// Скользящее окно принятых счётчиков.
@@ -234,6 +233,14 @@ pub struct Session {
 
 impl Session {
     /// Создаёт сессию из directional-ключей и per-session seed.
+    ///
+    /// AEAD выбирается по железу через `default_aead()`. Для тестов
+    /// с фиксированным примитивом — `with_aead`.
+    ///
+    /// Внимание: на гетерогенных пирах (ARM-клиент без AES ↔ x86-сервер
+    /// с AES) стороны выберут разный примитив и не поймут друг друга.
+    /// Согласование AEAD — задача handshake (ROADMAP §4), пока обе
+    /// стороны обязаны вызвать `with_aead` с одним значением.
     pub fn new(
         sending: &[u8; KEY_LEN],
         receiving: &[u8; KEY_LEN],
@@ -242,9 +249,24 @@ impl Session {
         padding: bool,
         max_size: u16,
     ) -> Self {
+        Self::with_aead(sending, receiving, salt, session_seed, padding, max_size, default_aead())
+    }
+
+    /// То же, но с явным AEAD. Нужен тестам и бенчам, чтобы гонять
+    /// оба примитива на одной машине независимо от CPUID.
+    pub fn with_aead(
+        sending: &[u8; KEY_LEN],
+        receiving: &[u8; KEY_LEN],
+        salt: [u8; 8],
+        session_seed: [u8; 32],
+        padding: bool,
+        max_size: u16,
+        aead: AeadKind,
+    ) -> Self {
         Self {
             sending: Key::from_bytes(sending),
             receiving: Key::from_bytes(receiving),
+            aead,
             salt,
             recv_window: 0,
             recv_max: 0,
@@ -253,6 +275,11 @@ impl Session {
             scratch: Vec::with_capacity(max_size as usize + TAG_LEN),
             camo: Camouflage::new(&session_seed, padding, max_size),
         }
+    }
+
+    /// Какой AEAD выбрала сессия.
+    pub fn aead(&self) -> AeadKind {
+        self.aead
     }
 
     /// Шифрует исходящий пакет в батч-буфер.
@@ -271,15 +298,34 @@ impl Session {
             None => payload.len(),
         };
 
+        let padded = pad_to(payload, payload_len);
         let slot = &mut batch.packets[idx];
-        seal_packet(
-            &TransportAead::new(&self.sending),
-            self.salt,
-            counter,
-            &pad_to(payload, payload_len),
-            slot,
-            &mut self.scratch,
-        )?;
+        // Диспетчеризация без dyn: ветка выбирается раз на пакет,
+        // а не раз на байт. Цена — один match, а не виртуальный вызов.
+        match self.aead {
+            AeadKind::ChaCha20Poly1305 => {
+                use wirelite_crypto::aead::ChaCha20Poly1305;
+                seal_packet(
+                    &ChaCha20Poly1305::new(&self.sending),
+                    self.salt,
+                    counter,
+                    &padded,
+                    slot,
+                    &mut self.scratch,
+                )?;
+            }
+            AeadKind::Aes256Gcm => {
+                use wirelite_crypto::aead::Aes256Gcm;
+                seal_packet(
+                    &Aes256Gcm::new(&self.sending),
+                    self.salt,
+                    counter,
+                    &padded,
+                    slot,
+                    &mut self.scratch,
+                )?;
+            }
+        }
 
         self.send_counter = self.send_counter.wrapping_add(1);
         Ok(idx)
@@ -340,8 +386,17 @@ impl Session {
         &mut self,
         buf: &'a mut Vec<u8>,
     ) -> Result<(u32, &'a [u8]), SealError> {
-        let (counter, payload) =
-            open_packet(&TransportAead::new(&self.receiving), buf, &mut self.scratch)?;
+        let result = match self.aead {
+            AeadKind::ChaCha20Poly1305 => {
+                use wirelite_crypto::aead::ChaCha20Poly1305;
+                open_packet(&ChaCha20Poly1305::new(&self.receiving), buf, &mut self.scratch)
+            }
+            AeadKind::Aes256Gcm => {
+                use wirelite_crypto::aead::Aes256Gcm;
+                open_packet(&Aes256Gcm::new(&self.receiving), buf, &mut self.scratch)
+            }
+        };
+        let (counter, payload) = result?;
         if !self.check_replay(counter) {
             return Err(SealError::AuthFailed);
         }
@@ -528,5 +583,42 @@ mod tests {
         // стойкости AEAD.
         assert_ne!(&ready[0][..12], &ready[1][..12]);
         assert_ne!(&ready[1][..12], &ready[2][..12]);
+    }
+
+    fn session_pair_with(kind: AeadKind, seed: u8) -> (Session, Session) {
+        let a = [seed; KEY_LEN];
+        let b = [seed + 1; KEY_LEN];
+        let sa = [seed; 8];
+        let sb = [seed + 1; 8];
+        let s1 = Session::with_aead(&a, &b, sa, [seed; 32], true, 1440, kind);
+        let s2 = Session::with_aead(&b, &a, sb, [seed; 32], true, 1440, kind);
+        (s1, s2)
+    }
+
+    #[test]
+    fn both_aeads_roundtrip() {
+        // Регрессия на захардкоженный ChaCha: сессия обязана работать
+        // с любым примитивом, который выбрало железо.
+        for kind in [AeadKind::ChaCha20Poly1305, AeadKind::Aes256Gcm] {
+            let (mut tx, mut rx) = session_pair_with(kind, 11);
+            assert_eq!(tx.aead(), kind);
+            let mut batch = BatchBuffer::default();
+            tx.seal_into(b"aead agility", &mut batch).unwrap();
+            let mut wire = batch.ready()[0].clone();
+            let (_, opened) = rx.open(&mut wire).unwrap();
+            assert!(opened.starts_with(b"aead agility"));
+        }
+    }
+
+    #[test]
+    fn mismatched_aead_is_rejected() {
+        // Разные примитивы на концах — не «тихий» мусор, а AuthFailed.
+        // В проде это закроет handshake согласованием (ROADMAP §4).
+        let (mut tx, _) = session_pair_with(AeadKind::ChaCha20Poly1305, 12);
+        let (_, mut rx) = session_pair_with(AeadKind::Aes256Gcm, 12);
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"hello", &mut batch).unwrap();
+        let mut wire = batch.ready()[0].clone();
+        assert_eq!(rx.open(&mut wire).unwrap_err(), SealError::AuthFailed);
     }
 }

@@ -12,13 +12,17 @@ use crate::KEY_LEN;
 /// Размер хэша BLAKE2s.
 pub const HASH_LEN: usize = 32;
 
-
-
-/// BLAKE2s с ключом = обычный BLAKE2s-256 без аутентификации.
+/// BLAKE2s-256 с доменным разделением.
 ///
-/// В WireGuard используется keyed-BLAKE2s для `MAC1`/`MAC2` (cookie) и
-/// unkeyed-BLAKE2s для вывода ключей из DH. Здесь обёртка даёт единый
-/// интерфейс.
+/// Когда `key` пуст — это стандартный BLAKE2s-256 (вектор из RFC 7693
+/// в тесте ниже). Когда `key` не пуст — это **не** стандартный keyed-BLAKE2s
+/// (там ключ паддится до блока и идёт через IV), а `new_with_prefix(key)`:
+/// домен + данные в одном проходе. Для наших задач (cookie, KDF, junk)
+/// этого достаточно, но называть это «keyed-BLAKE2s по RFC» было бы
+/// неправдой — поэтому честно фиксируем отличие здесь.
+///
+/// Если понадобится строгий MAC — переходить на `Blake2sMac`, а не
+/// чинить это место молча: сменятся все выводы KDF.
 pub fn blake2s(key: &[u8], data: &[u8]) -> [u8; HASH_LEN] {
     use blake2::digest::consts::U32;
     use blake2::{Blake2s, Digest};
@@ -51,15 +55,13 @@ pub fn hkdf_blake2s(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
 
     let prk = blake2s(salt, ikm);
 
-    let mut previous: Option<Vec<u8>> = None;
+    let mut previous: Vec<u8> = Vec::new();
     let mut counter: u8 = 1;
     let mut written = 0;
 
     while written < out.len() {
-        let mut msg = Vec::with_capacity(previous.as_ref().map_or(0, |p| p.len()) + info.len() + 1);
-        if let Some(p) = &previous {
-            msg.extend_from_slice(p);
-        }
+        let mut msg = Vec::with_capacity(previous.len() + info.len() + 1);
+        msg.extend_from_slice(&previous);
         msg.extend_from_slice(info);
         msg.push(counter);
 
@@ -68,13 +70,10 @@ pub fn hkdf_blake2s(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
         out[written..written + take].copy_from_slice(&block[..take]);
         written += take;
 
-        previous = Some(msg_to_block(&block));
+        previous.clear();
+        previous.extend_from_slice(&block);
         counter = counter.wrapping_add(1);
     }
-}
-
-fn msg_to_block(block: &[u8; HASH_LEN]) -> Vec<u8> {
-    block.to_vec()
 }
 
 /// Выводит пару направлений (`send`/`recv`) из одного секрета.

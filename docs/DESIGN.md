@@ -304,22 +304,11 @@ wirelite/
     wirelite-proto/     маскировка: ranges, signature, timers, camouflage
     wirelite-session/   сессии, батчинг, шифрование пакетов, replay-окно
     wirelite-config/    парсер конфигов, генерация ключей
-  docs/
-    DESIGN.md           этот файл
-
-## 6. Структура репозитория
-
-```
-wirelite/
-  Cargo.toml            workspace
-  crates/
-    wirelite-crypto/    AEAD, BLAKE2s, HKDF, X25519, DH-кэш + бенчмарки
-    wirelite-proto/     маскировка: ranges, signature, timers, camouflage
-    wirelite-session/   сессии, батчинг, шифрование пакетов, replay-окно
-    wirelite-config/    парсер конфигов, генерация ключей
+    wirelite-tun/       TUN-устройство — пустой, этап 1 ROADMAP
   docs/
     DESIGN.md           этот файл
     SPEC.md             формат пакетов
+    ROADMAP.md          план работ, порядок этапов
     AWG-AUDIT.md        разбор AmneziaWG 3.x
     THREAT-MODEL.md     границы защиты
     BENCH.md            измеренные цифры
@@ -328,7 +317,8 @@ wirelite/
 
 Крейт `wirelite-session` **не работает с сетью**: там нет TUN, нет UDP и
 нет демона. Имя было переименовано с `wirelite-tun`, которое вводило в
-заблуждение.
+заблуждение — отсюда и новый `wirelite-tun`, который будет занимать
+настоящее устройство.
 
 ## 7. Открытые вопросы
 

@@ -196,6 +196,9 @@ impl Config {
                             .map(|s| Cidr::parse(s.trim()))
                             .collect::<Result<Vec<_>, _>>()?
                     }
+                    // Молча пропускаем поля AWG/WG (Endpoint, Keepalive
+                    // и т.д.): парсер обязан читать чужие конфиги, а не
+                    // падать на них. Свои поля — только выше.
                     _ => {}
                 }
             } else {
@@ -215,6 +218,11 @@ impl Config {
                         cfg.rekey_hardness =
                             v.parse().map_err(|_| ConfigError::BadValue("RekeyHardness"))?
                     }
+                    // Неизвестные ключи Interface (Address, DNS, Table,
+                    // PostUp/Down из ROADMAP §5) пока пропускаем, чтобы
+                    // не ломать чтение реальных wg-конфигов. Когда
+                    // появится TUN — эти поля станут обязательными,
+                    // а не игнорируемыми. TODO(roadmap-5).
                     _ => {}
                 }
             }

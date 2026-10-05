@@ -9,9 +9,11 @@ pub mod aead;
 pub mod hash;
 pub mod dh;
 
-pub use aead::{Aead, AeadError, KeyInit, Nonce};
+pub use aead::{Aead, AeadError, AeadKind, KeyInit, Nonce, default_aead};
 pub use hash::{blake2s, derive_direction_keys, derive_rekey, hkdf_blake2s};
-pub use dh::{x25519, public_key, OsRng, StaticDhCache, StaticSecret};
+pub use dh::{SHARED_KEY_LEN, StaticDhCache, StaticSecret, x25519, public_key, OsRng};
+/// Длина публичного ключа X25519 — единый источник истины в `dh`.
+pub use dh::PUBLIC_KEY_LEN;
 
 /// Максимальный размер пакета, который мы готовы принять/отправить.
 ///
@@ -48,9 +50,6 @@ pub const NONCE_LEN: usize = 12;
 /// серверах с AES-NI. Один размер на оба примитива — меньше кода
 /// в протоколе и в KDF.
 pub const KEY_LEN: usize = 32;
-
-/// Длина публичного ключа X25519.
-pub const PUBLIC_KEY_LEN: usize = 32;
 
 #[cfg(test)]
 mod tests {
