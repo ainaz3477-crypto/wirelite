@@ -1,0 +1,13 @@
+[package]
+name = "wirelite-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TUN-устройство WireLite: чтение и запись IP-пакетов"
+
+# Крейт появится на этапе 1 плана в docs/ROADMAP.md. Пока файлов нет,
+# Cargo не даёт собрать workspace с пустым member, поэтому создан
+# как есть с одной декларацией.
+
+[dependencies]
