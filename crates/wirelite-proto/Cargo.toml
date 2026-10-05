@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Формат пакетов и state machine хендшейка WireLite"
+description = "Маскировка WireLite: диапазоны заголовков, псевдопротокольные пакеты, таймеры"
 
 [dependencies]
 wirelite-crypto = { workspace = true }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Крипто-примитивы WireLite: AEAD, KDF, DH, бенчмарки под слабые CPU"
+description = "Крипто-примитивы WireLite: AEAD, BLAKE2s, HKDF, X25519, DH-кэш"
 
 [dependencies]
 chacha20poly1305 = { workspace = true }

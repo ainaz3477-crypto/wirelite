@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Userspace-датапайт WireLite: TUN + UDP, батчинг, zero-copy"
+description = "Сессии WireLite: батчинг, шифрование пакетов, replay-окно. Без TUN и UDP."
 
 [dependencies]
 wirelite-crypto = { workspace = true }
 wirelite-proto = { workspace = true }
-wirelite-config = { workspace = true }
+# wirelite-config объявлен, но не используется: он нужен демону, который
+# ещё не написан. Убрать из зависимостей сейчас, чтобы не тащить в
+# собранный крейт то, что не компилируется в его граф. Вернётся вместе
+# с точкой входа.

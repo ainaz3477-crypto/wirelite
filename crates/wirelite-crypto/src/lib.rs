@@ -19,6 +19,13 @@ pub use dh::{x25519, public_key, OsRng, StaticDhCache, StaticSecret};
 /// коде, и в конфиге, чтобы padding никогда не вылез за MTU.
 pub const MAX_PACKET_SIZE: usize = 1500;
 
+/// Максимальный размер пейлоада, помещающийся в `MAX_PACKET_SIZE`.
+///
+/// Место для AEAD-тега вычитается, потому что тег отправляется на
+/// провод вместе с пейлоадом: пакет длиной `MAX_PACKET_SIZE` нельзя
+/// собрать, не урезав пейлоад.
+pub const MAX_AEAD_PAYLOAD: usize = MAX_PACKET_SIZE - TRANSPORT_HEADER_LEN - TAG_LEN;
+
 /// Заголовок транспортного пакета в WireLite: 4 байта little-endian
 /// счётчика + 8 байт `salt` = 12 байт.
 ///
@@ -45,8 +52,27 @@ pub const KEY_LEN: usize = 32;
 /// Длина публичного ключа X25519.
 pub const PUBLIC_KEY_LEN: usize = 32;
 
-/// Максимальный размер сообщения AEAD: ChaCha20-Poly1305 в этой
-/// реализации ограничен (2^38 − 64) байт, но нам это не нужно.
-pub fn max_aead_payload() -> usize {
-    MAX_PACKET_SIZE - TRANSPORT_HEADER_LEN - TAG_LEN
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_header_is_exactly_nonce_len() {
+        // Заголовок совпадает с nonce и не тратится дважды — в этом
+        // и состоит экономия 4 байт против WireGuard.
+        assert_eq!(TRANSPORT_HEADER_LEN, NONCE_LEN);
+    }
+
+    #[test]
+    fn max_payload_fits_in_max_packet() {
+        assert_eq!(MAX_AEAD_PAYLOAD + TRANSPORT_HEADER_LEN + TAG_LEN, MAX_PACKET_SIZE);
+    }
+
+    #[test]
+    fn constants_are_the_documented_sizes() {
+        assert_eq!(KEY_LEN, 32, "ChaCha20 требует 256 бит");
+        assert_eq!(PUBLIC_KEY_LEN, 32, "X25519");
+        assert_eq!(TAG_LEN, 16, "у обоих примитивов");
+        assert_eq!(NONCE_LEN, 12, "стандарт для ChaCha20 и GCM");
+    }
 }

@@ -145,18 +145,45 @@ fn build_dns(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
     pkt[10] = 0x00;
     pkt[11] = 0x00;
 
-    if pkt.len() > 12 {
-        pkt[12] = 0x00; // root label
-        pkt[13] = 0x08;
-        // Имя, похожее на настоящий домен: буквы, дефис, точка.
-        for (i, slot) in pkt.iter_mut().enumerate().skip(14) {
-            let v = unbiased(&r, i);
-            let byte = match i % 3 {
-                0 => b'a' + (v % 26),
-                1 => b'-' + (v % 1) + b'a' - 1,
-                _ => b'0' + (v % 10),
-            };
-            *slot = byte;
+    // Имя домена. В настоящем DNS каждая метка начинается с байта длины
+    // и заканчивается точкой, а сам пакет — нулевым байтом. Строим
+    // именно эту структуру, иначе проверка длины в резолвере ломается.
+    if pkt.len() > 13 {
+        pkt[12] = 0x00; // пустой корневой суффикс заканчивает имя
+        let labels: [&[u8]; 3] = [b"www", b"cloudflare", b"com"];
+        let mut pos = 13usize;
+        let mut ok = true;
+        for label in labels {
+            if pos + label.len() + 1 > pkt.len() - 5 {
+                ok = false;
+                break;
+            }
+            pkt[pos] = label.len() as u8;
+            pos += 1;
+            pkt[pos..pos + label.len()].copy_from_slice(label);
+            pos += label.len();
+        }
+        if !ok {
+            // Пакет слишком мал для трёх меток — заполняем остаток
+            // случайными байтами, структура имени уже не важна.
+            for (i, slot) in pkt.iter_mut().enumerate().skip(13) {
+                *slot = unbiased(&r, i);
+            }
+        } else {
+            // Нулевой байт закрывает имя, дальше идут QTYPE и QCLASS —
+            // по два байта каждый, в сетевом порядке.
+            if pos + 5 <= pkt.len() {
+                pkt[pos] = 0x00; // конец имени
+                pkt[pos + 1] = 0x00;
+                pkt[pos + 2] = 0x01; // QTYPE = A
+                pkt[pos + 3] = 0x00;
+                pkt[pos + 4] = 0x01; // QCLASS = IN
+                // Остаток — случайные байты, чтобы длина пакета не
+                // выдавала структуру.
+                for (i, slot) in pkt.iter_mut().enumerate().skip(pos + 5) {
+                    *slot = unbiased(&r, i);
+                }
+            }
         }
     }
 }
@@ -244,6 +271,51 @@ mod tests {
         assert_eq!(p[2], 0x01, "QR=0, RD=1 — стандартный запрос");
         assert_eq!(p[5], 0x01, "QDCOUNT должен быть 1");
         assert_eq!(p[7], 0x00, "ANCOUNT должен быть 0");
+    }
+
+    #[test]
+    fn dns_qname_is_well_formed() {
+        // Структура имени проверяется по правилам RFC 1035: каждая
+        // метка начинается с байта своей длины, заканчивается точкой,
+        // имя закрыто нулевым байтом.
+        let p = Signature::DnsQuery.build(64, &seed(2), 0);
+        assert_eq!(p[13], 3, "длина первой метки");
+        assert_eq!(&p[14..17], b"www");
+        assert_eq!(p[17], 10, "длина второй метки");
+        assert_eq!(&p[18..28], b"cloudflare");
+        assert_eq!(p[28], 3, "длина третьей метки");
+        assert_eq!(&p[29..32], b"com");
+        assert_eq!(p[32], 0x00, "конец имени");
+        assert_eq!(&p[33..35], &[0x00, 0x01], "QTYPE = A");
+        assert_eq!(&p[35..37], &[0x00, 0x01], "QCLASS = IN");
+    }
+
+    #[test]
+    fn dns_qname_is_well_formed_minimal_packet() {
+        // Тот же разбор на пакете минимальной длины: смещения не
+        // должны «поехать», потому что QTYPE и QCLASS пишутся после
+        // проверки границ.
+        let p = Signature::DnsQuery.build(40, &seed(11), 0);
+        assert_eq!(p.len(), 40);
+        assert_eq!(p[13], 3);
+        assert_eq!(&p[14..17], b"www");
+        assert_eq!(p[17], 10);
+        assert_eq!(&p[18..28], b"cloudflare");
+        assert_eq!(p[28], 3);
+        assert_eq!(&p[29..32], b"com");
+        assert_eq!(p[32], 0x00, "конец имени");
+        assert_eq!(&p[33..35], &[0x00, 0x01], "QTYPE = A");
+        assert_eq!(&p[35..37], &[0x00, 0x01], "QCLASS = IN");
+    }
+
+    #[test]
+    fn dns_name_fits_in_minimum_length_packet() {
+        // Минимальная правдоподобная длина 12 — имени там не поместиться
+        // не должно приводить к панике.
+        for len in [12usize, 13, 14, 20, 33, 34, 36, 38] {
+            let p = Signature::DnsQuery.build(len, &seed(4), 0);
+            assert_eq!(p.len(), len.max(12), "длина {len}: получено {}", p.len());
+        }
     }
 
     #[test]

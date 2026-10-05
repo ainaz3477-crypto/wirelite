@@ -107,8 +107,15 @@ impl RngCore for OsRng {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        getrandom::getrandom(dest)
-            .map_err(|_| rand_core::Error::from(core::num::NonZeroU32::new(1).unwrap()))
+        // `rand_core::Error` — это newtype над `NonZeroU32`, поэтому
+        // ненулевой код обязан быть вычислен. Константа вынесена, чтобы
+        // не создавать `NonZeroU32` в рантайме и не тянуть `unwrap`.
+        const CODE: core::num::NonZeroU32 = match core::num::NonZeroU32::new(1) {
+            Some(v) => v,
+            // `None` невозможен для 1: значение ненулевое.
+            None => unreachable!(),
+        };
+        getrandom::getrandom(dest).map_err(|_| rand_core::Error::from(CODE))
     }
 }
 
