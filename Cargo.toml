@@ -4,7 +4,7 @@ members = [
     "crates/wirelite-crypto",
     "crates/wirelite-proto",
     "crates/wirelite-config",
-    "crates/wirelite-tun",
+    "crates/wirelite-session",
 ]
 
 [workspace.package]
@@ -17,7 +17,7 @@ license = "MIT"
 wirelite-crypto = { path = "crates/wirelite-crypto" }
 wirelite-proto = { path = "crates/wirelite-proto" }
 wirelite-config = { path = "crates/wirelite-config" }
-wirelite-tun = { path = "crates/wirelite-tun" }
+wirelite-session = { path = "crates/wirelite-session" }
 
 # Крипто-примитивы. Какой AEAD победит — решает бенчмарк, см. docs/DESIGN.md §4.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }

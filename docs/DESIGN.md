@@ -247,7 +247,7 @@ KDF: **HKDF-BLAKE2s**, реализация в `hash.rs`.
 - сервер с десятками-сотнями клиентов на 1 vCPU.
 
 Для потокового трафика решающий фактор — не крипто-примитив, а батчинг
-системных вызовов и отсутствие копий в датапайте (`wirelite-tun`).
+системных вызовов и отсутствие копий в датапайте (`wirelite-session`).
 
 > Честная оценка: на 1 vCPU с AES-NI разница WireGuard/WireLite
 > в пропускной способности будет в пределах шума на длинных сессиях.
@@ -274,7 +274,7 @@ wirelite/
   crates/
     wirelite-crypto/    AEAD, hash, KDF, DH + бенчмарки
     wirelite-proto/     handshake state machine, packet format, маскировка
-    wirelite-tun/       userspace datapath: TUN, UDP, batching, zero-copy
+    wirelite-session/       userspace datapath: TUN, UDP, batching, zero-copy
     wirelite-config/    парсер конфигов, keypair
   docs/
     DESIGN.md           этот файл
