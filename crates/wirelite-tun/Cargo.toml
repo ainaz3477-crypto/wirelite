@@ -1,0 +1,12 @@
+[package]
+name = "wirelite-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Userspace-датапайт WireLite: TUN + UDP, батчинг, zero-copy"
+
+[dependencies]
+wirelite-crypto = { workspace = true }
+wirelite-proto = { workspace = true }
+wirelite-config = { workspace = true }

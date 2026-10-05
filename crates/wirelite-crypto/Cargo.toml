@@ -1,0 +1,30 @@
+[package]
+name = "wirelite-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Крипто-примитивы WireLite: AEAD, KDF, DH, бенчмарки под слабые CPU"
+
+[dependencies]
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+blake2 = { workspace = true }
+aes-gcm = { workspace = true }
+getrandom = { workspace = true }
+rand_core = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "bench_aead"
+harness = false
+
+[[bench]]
+name = "bench_dh"
+harness = false
+
+[[bench]]
+name = "bench_hash"
+harness = false

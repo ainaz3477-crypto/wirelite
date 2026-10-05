@@ -1,0 +1,24 @@
+# Сборка
+/target/
+**/*.rs.bk
+
+# Секреты и локальные настройки
+*.key
+*.pem
+*.secret
+.env
+.env.*
+/config.local.toml
+/wirelite.conf
+
+# Результаты бенчмарков: зависят от машины, в репозитории им не место.
+# Итоговые числа живут в docs/BENCH.md.
+/benches/**/target/
+/criterion/
+**/new/benchmark/
+
+# Инструменты
+/.idea/
+/.vscode/
+*.swp
+.DS_Store

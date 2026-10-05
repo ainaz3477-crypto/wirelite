@@ -1,0 +1,20 @@
+# Разработка ведётся на Windows, сборка идёт на Linux.
+# Без этого файла git на Windows будет converts LF → CRLF в рабочей
+# копии, и на сервере Rust-исходники соберутся с \r в конце строк.
+
+* text=auto eol=lf
+
+# Windows-овские скрипты — по определению CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Бинарное и всё, где переводы строк не имеют значения.
+*.png binary
+*.jpg binary
+*.gz binary
+*.tgz binary
+*.exe binary
+
+# Документация всегда LF: она читается и в браузере на GitHub.
+*.md text eol=lf

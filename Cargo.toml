@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wirelite-crypto",
+    "crates/wirelite-proto",
+    "crates/wirelite-config",
+    "crates/wirelite-tun",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+
+[workspace.dependencies]
+wirelite-crypto = { path = "crates/wirelite-crypto" }
+wirelite-proto = { path = "crates/wirelite-proto" }
+wirelite-config = { path = "crates/wirelite-config" }
+wirelite-tun = { path = "crates/wirelite-tun" }
+
+# Крипто-примитивы. Какой AEAD победит — решает бенчмарк, см. docs/DESIGN.md §4.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "getrandom", "precomputed-tables"] }
+blake2 = { version = "0.10", default-features = false }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+getrandom = { version = "0.2", default-features = false }
+rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

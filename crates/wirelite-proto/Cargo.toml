@@ -1,0 +1,10 @@
+[package]
+name = "wirelite-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Формат пакетов и state machine хендшейка WireLite"
+
+[dependencies]
+wirelite-crypto = { workspace = true }

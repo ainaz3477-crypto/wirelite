@@ -1,0 +1,340 @@
+//! Маскировка трафика: junk-пакеты, подмена заголовков, padding.
+//!
+//! Здесь закрываются дыры AmneziaWG, перечисленные в `docs/DESIGN.md` §3.4.
+//! Главное отличие от AWG: **всё выводится из per-session seed**, а не из
+//! долговременного ключа. В AWG junk-размеры и magic header детерминированы
+//! конфигурацией, поэтому DPI, увидев один трафик с данным пиром, может
+//! обучиться на его длинах и заголовках и узнать все последующие сессии.
+//! Здесь каждая сессия даёт новый рисунок.
+
+use wirelite_crypto::hash::blake2s;
+
+/// Классы размера для padding.
+///
+/// Подобраны так, чтобы диапазон размеров WireLite-пакетов перекрывался
+/// с диапазоном размеров обычного HTTPS/QUIC-трафика: 128 — мелкий ACK,
+/// 256/512 — типичный веб, 1280 — WebRTC/видео, 1440 — верхняя граница.
+pub const SIZE_CLASSES: [u16; 6] = [128, 256, 512, 1024, 1280, 1440];
+
+/// Класс размера, к которому приводится пакет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeClass {
+    /// Не паддить: полезная нагрузка уже близка к границе MTU.
+    None,
+    /// Привести к конкретному размеру.
+    Fixed(u16),
+}
+
+impl SizeClass {
+    /// Выбирает класс по длине данных и явному профилю.
+    ///
+    /// Логика: если пакет уже больше `max_size`, паддинг невозможен —
+    /// вернём `None`, чтобы не выйти за MTU. Иначе берём наименьший класс,
+    /// который вмещает пакет.
+    pub fn for_payload(len: usize, max_size: u16, enabled: bool) -> Self {
+        if !enabled || len as u16 >= max_size {
+            return SizeClass::None;
+        }
+        for &class in &SIZE_CLASSES {
+            if len as u16 <= class {
+                return SizeClass::Fixed(class);
+            }
+        }
+        SizeClass::Fixed(max_size)
+    }
+
+    /// Целевой размер с учётом AEAD-тега.
+    ///
+    /// Целевой размер снаружи — это `payload + tag`. То есть если мы
+    /// хотим, чтобы пакет на проводе был 512 байт, AEAD должен
+    /// зашифровать 512 − 16 байт.
+    pub fn target_wire_size(self) -> Option<usize> {
+        match self {
+            SizeClass::None => None,
+            SizeClass::Fixed(n) => Some(n as usize),
+        }
+    }
+}
+
+/// Junk-пакеты: мусор перед началом сессии.
+///
+/// В AWG их количество и размеры выводятся из долговременного ключа,
+/// поэтому одинаковы для всех сессий с одним пиром. Здесь рисунок
+/// зависит от `session_seed`, который уникален для каждой сессии.
+#[derive(Debug, Clone)]
+pub struct JunkPattern {
+    /// Сколько junk-пакетов отправить перед handshake.
+    pub count: u8,
+    /// Размеры пакетов, по одному на каждый.
+    pub sizes: [u16; Self::MAX_JUNK],
+    /// Содержимое заголовков — по одному блоку на пакет.
+    pub headers: [[u8; Self::MAX_HEADER]; Self::MAX_JUNK],
+}
+
+/// Максимум junk-пакетов за одну сессию.
+///
+/// 8 — верхняя граница. Больше DPI всё равно отличает «залп» от
+/// нормального трафика по синхронности, а трафик стоит реальных денег
+/// в узком канале.
+impl JunkPattern {
+    pub const MAX_JUNK: usize = 8;
+    /// Максимальный размер junk-пакета.
+    pub const MAX_HEADER: usize = 64;
+    /// Диапазон количества: 0..=MAX_JUNK.
+    pub const MAX_COUNT: u8 = Self::MAX_JUNK as u8;
+
+    /// Выводит рисунок из per-session seed.
+    ///
+    /// `session_seed` обязан быть уникален для каждой сессии. Если
+    /// передать сюда долговременный ключ, вернётся ровно та уязвимость,
+    /// что есть в AWG.
+    pub fn from_session_seed(session_seed: &[u8; 32]) -> Self {
+        // Равномерное распределение по 0..=MAX_COUNT.
+        // Берём старший байт хэша: он равномернее остальных.
+        let raw = blake2s(b"wirelite-junk-seed-v1", session_seed)[0];
+        let count = raw % (Self::MAX_COUNT + 1);
+
+        let mut sizes = [0u16; Self::MAX_JUNK];
+        let mut headers = [[0u8; Self::MAX_HEADER]; Self::MAX_JUNK];
+
+        for i in 0..Self::MAX_JUNK {
+            // Размер в диапазоне 12..=255 байт. Маленькие размеры
+            // выглядят как ICMP/ACK-мусор, большие — как часть HTTPS.
+            let size_seed = [session_seed.as_slice(), &[i as u8]].concat();
+            let b = blake2s(b"wirelite-junk-size-v1", &size_seed);
+            sizes[i] = 12 + (u16::from(b[0]) % 244) as u16;
+
+            // Заголовок: случайные байты, но длиной `sizes[i]`
+            // минус 12 байт служебного хвоста.
+            let header_seed = [session_seed.as_slice(), &[i as u8], b"\xff"].concat();
+            let material = blake2s(b"wirelite-junk-header-v1", &header_seed);
+            for (j, slot) in headers[i].iter_mut().enumerate() {
+                *slot = material[j % material.len()];
+            }
+        }
+
+        Self {
+            count,
+            sizes,
+            headers,
+        }
+    }
+
+    /// Возвращает junk-пакеты в порядке отправки.
+    ///
+    /// Длина каждого пакета **в точности** равна `sizes[i]`: иначе
+    /// размерный отпечаток, ради которого всё затевалось, не совпадёт
+    /// с тем, что видит DPI.
+    pub fn packets(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        let count = self.count as usize;
+        (0..count).map(move |i| {
+            let size = self.sizes[i] as usize;
+            let mut pkt = Vec::with_capacity(size);
+
+            // Случайное тело. Материал циклически повторяется, если
+            // размер пакета больше заголовка из `MAX_HEADER` байт.
+            let material = &self.headers[i];
+            for n in 0..size.saturating_sub(TRAILER.len()) {
+                pkt.push(material[n % material.len()]);
+            }
+
+            // Хвост из 12 байт: имитируем типичный заголовок
+            // транспортного протокола. Случайные байты не подходят —
+            // у настоящего QUIC/ICMP первые биты имеют структуру,
+            // и DPI на это смотрит.
+            for &b in TRAILER.iter().take(size) {
+                pkt.push(b);
+            }
+            debug_assert_eq!(pkt.len(), size);
+            pkt
+        })
+    }
+}
+
+/// 12-байтный хвост junk-пакета.
+///
+/// Значения выбраны как у типичного QUIC Initial: первый байт с
+/// установленным старшим битом (long header), далее версия и
+/// длина. Для DPI это правдоподобнее, чем случайные байты.
+const TRAILER: [u8; 12] = [
+    0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Per-session маскировка.
+///
+/// Экземпляр создаётся один раз на сессию и потом только читается,
+/// поэтому он `Sync` без дополнительной синхронизации.
+#[derive(Debug, Clone)]
+pub struct Camouflage {
+    junk: JunkPattern,
+    /// Соль для перезаписи заголовков transport-пакетов.
+    header_salt: [u8; 32],
+    /// Размер профиля заголовка: сколько байт добавляем/переписываем.
+    header_len: usize,
+    padding_enabled: bool,
+    max_size: u16,
+}
+
+impl Camouflage {
+    /// Создаёт маскировку из per-session seed.
+    pub fn new(session_seed: &[u8; 32], padding_enabled: bool, max_size: u16) -> Self {
+        let junk = JunkPattern::from_session_seed(session_seed);
+
+        let mut header_salt = [0u8; 32];
+        header_salt.copy_from_slice(&blake2s(b"wirelite-header-salt-v1", session_seed));
+
+        // Длина профиля 1..=8 байт: достаточно, чтобы сломать
+        // сигнатурный анализ, но не увеличивать оверхед заметно.
+        let raw = blake2s(b"wirelite-header-len-v1", session_seed)[0];
+        let header_len = 1 + (raw % 8) as usize;
+
+        Self {
+            junk,
+            header_salt,
+            header_len,
+            padding_enabled,
+            max_size,
+        }
+    }
+
+    pub fn junk(&self) -> &JunkPattern {
+        &self.junk
+    }
+
+    pub fn header_len(&self) -> usize {
+        self.header_len
+    }
+
+    /// Определяет padding-класс для пакета полезной нагрузки.
+    pub fn size_class(&self, payload_len: usize) -> SizeClass {
+        SizeClass::for_payload(payload_len, self.max_size, self.padding_enabled)
+    }
+
+    /// Максимальный размер пакета на проводе, заданный профилем.
+    pub fn max_size(&self) -> u16 {
+        self.max_size
+    }
+
+    /// Переписывает заголовок transport-пакета, зависящий от session seed.
+    ///
+    /// Закрывает дыру AWG: там `H1..H4` — фиксированные байты из конфига,
+    /// которые детектируются как «магическое число». Здесь содержимое
+    /// выводится из session key и меняется каждую сессию.
+    pub fn rewrite_header(&self, counter: u32, out: &mut [u8]) {
+        let n = out.len().min(self.header_len);
+        for (i, slot) in out.iter_mut().take(n).enumerate() {
+            let seed = [counter.to_le_bytes().as_slice(), &[i as u8], &self.header_salt].concat();
+            *slot = blake2s(b"wirelite-header-v1", &seed)[0];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(n: u8) -> [u8; 32] {
+        [n; 32]
+    }
+
+    #[test]
+    fn junk_differs_between_sessions() {
+        // Ключевая защита от обучения DPI: рисунок обязан отличаться.
+        let a = JunkPattern::from_session_seed(&seed(1));
+        let b = JunkPattern::from_session_seed(&seed(2));
+        let same: usize = (0..JunkPattern::MAX_JUNK)
+            .filter(|&i| a.sizes[i] == b.sizes[i])
+            .count();
+        // Случайное совпадение 1/244 на элемент — 8 совпадений
+        // практически невозможно, но тест не должен быть хрупким.
+        assert!(same < 3, "junk sizes must not repeat across sessions");
+    }
+
+    #[test]
+    fn junk_is_deterministic_for_same_seed() {
+        let a = JunkPattern::from_session_seed(&seed(7));
+        let b = JunkPattern::from_session_seed(&seed(7));
+        assert_eq!(a.count, b.count);
+        assert_eq!(a.sizes, b.sizes);
+    }
+
+    #[test]
+    fn junk_packet_sizes_match_declared_sizes() {
+        let pattern = JunkPattern::from_session_seed(&seed(3));
+        let packets: Vec<_> = pattern.packets().collect();
+        assert_eq!(packets.len(), pattern.count as usize);
+        for (i, pkt) in packets.iter().enumerate() {
+            assert_eq!(pkt.len(), pattern.sizes[i] as usize);
+        }
+    }
+
+    #[test]
+    fn header_rewrite_differs_per_session() {
+        let mut a = [0u8; 8];
+        let mut b = [0u8; 8];
+        Camouflage::new(&seed(1), false, 1440).rewrite_header(5, &mut a);
+        Camouflage::new(&seed(2), false, 1440).rewrite_header(5, &mut b);
+        assert_ne!(a, b, "header must not be reproducible across sessions");
+    }
+
+    #[test]
+    fn header_rewrite_depends_on_counter() {
+        let camo = Camouflage::new(&seed(4), false, 1440);
+        let mut a = [0u8; 8];
+        let mut b = [0u8; 8];
+        camo.rewrite_header(1, &mut a);
+        camo.rewrite_header(2, &mut b);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn padding_never_exceeds_max_size() {
+        for len in [0usize, 100, 127, 128, 1439, 1440, 1500] {
+            let class = SizeClass::for_payload(len, 1440, true);
+            if let SizeClass::Fixed(n) = class {
+                assert!(n as usize >= len, "padding must not truncate payload");
+                assert!(n <= 1440, "padding must not exceed MTU");
+            }
+        }
+    }
+
+    #[test]
+    fn padding_disabled_returns_none() {
+        assert_eq!(SizeClass::for_payload(100, 1440, false), SizeClass::None);
+    }
+
+    #[test]
+    fn oversized_payload_is_not_padded() {
+        // 1500 байт не влезают ни в один класс — паддинг отключается,
+        // иначе пакет ушёл бы за MTU и сломал PMTUD.
+        assert_eq!(SizeClass::for_payload(1500, 1440, true), SizeClass::None);
+    }
+
+    #[test]
+    fn padding_preserves_payload_through_aead() {
+        // Интеграционная проверка: payload шифруется с паддингом,
+        // дешифруется — и восстанавливается точно.
+        use wirelite_crypto::aead::{Aead, Key, KeyInit, Nonce};
+        use wirelite_crypto::{KEY_LEN, NONCE_LEN, TAG_LEN};
+
+        let camo = Camouflage::new(&seed(9), true, 1440);
+        let payload = b"hello wirelite, padding should not leak content";
+        let class = camo.size_class(payload.len());
+        let target = class.target_wire_size().unwrap();
+        let plain_len = target - TAG_LEN;
+
+        let key = Key::from_bytes(&[1u8; KEY_LEN]);
+        let nonce = Nonce::from_bytes(&[2u8; NONCE_LEN]);
+        let aead = wirelite_crypto::aead::ChaCha20Poly1305::new(&key);
+
+        let mut buf = payload.to_vec();
+        buf.resize(plain_len, 0); // паддинг нулями
+        aead.encrypt_in_place(&nonce, &mut buf);
+        assert_eq!(buf.len(), target);
+
+        let mut out = buf.clone();
+        aead.decrypt_in_place(&nonce, &mut out).unwrap();
+        assert_eq!(&out[..payload.len()], payload);
+        assert!(out[payload.len()..].iter().all(|&b| b == 0));
+    }
+}
