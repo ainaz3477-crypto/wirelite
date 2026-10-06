@@ -8,3 +8,9 @@ description = "TUN-устройство WireLite: чтение и запись I
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
+
+# Только для примеров: сам крейт про TUN ничего не знает, а пример
+# `relay` собирает из TUN и сессии зашифрованный датапайн.
+[dev-dependencies]
+wirelite-crypto = { workspace = true }
+wirelite-session = { workspace = true }
