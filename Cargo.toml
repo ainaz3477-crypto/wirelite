@@ -22,6 +22,11 @@ wirelite-config = { path = "crates/wirelite-config" }
 wirelite-session = { path = "crates/wirelite-session" }
 wirelite-tun = { path = "crates/wirelite-tun" }
 
+# Linux: ioctl TUNSETIFF и файловый дескриптор. Крейт wirelite-tun
+# помечает свою зависимость через cfg(target_os = "linux"), потому что
+# виртуальный манифест workspace секцию `target` не допускает.
+libc = "0.2"
+
 # Крипто-примитивы. Какой AEAD победит — решает бенчмарк, см. docs/DESIGN.md §4.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "getrandom", "precomputed-tables"] }
