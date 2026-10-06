@@ -13,6 +13,7 @@ blake2 = { workspace = true }
 aes-gcm = { workspace = true }
 getrandom = { workspace = true }
 rand_core = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }

@@ -27,6 +27,13 @@ pub struct Config {
     pub private_key: [u8; 32],
     /// Публичный ключ интерфейса.
     pub public_key: [u8; 32],
+    /// Адреса интерфейса в CIDR.
+    ///
+    /// Поле было нужно давно: без него `to_wireguard_format` писал
+    /// фиксированный `Address = 10.0.0.1/24`, а `parse` этот адрес
+    /// игнорировал. Roundtrip терял адрес, и конфиг после
+    /// «сохранить и перечитать» менял сеть под ногами.
+    pub address: Vec<Cidr>,
     /// MTU туннеля.
     pub mtu: u16,
     /// Порт UDP. 0 — клиентский (выбирается эфемерный).
@@ -39,6 +46,18 @@ pub struct Config {
     /// перед полным DH-обменом (design §3.3).
     pub rekey_hardness: u32,
 }
+
+/// Границы MTU.
+///
+/// 576 — нижняя граница из RFC 1042 для IPv4, ниже фрагментация не
+/// работает и туннель рассыпается. 1500 — потолок Ethernet без jumbo
+/// frames, он же `MAX_PACKET_SIZE` в `wirelite-crypto`.
+///
+/// MTU = 0 тоже отвергается: он не «автоматический», он означает, что
+/// интерфейс нельзя поднять, и молча принимать такое — значит потом
+/// гадать, почему пакеты не идут.
+const MIN_MTU: u16 = 576;
+const MAX_MTU: u16 = 1500;
 
 /// Пир (клиент).
 #[derive(Debug, Clone)]
@@ -90,6 +109,20 @@ impl Cidr {
             })
         }
     }
+
+    /// Печатает адрес в виде `ip/prefix`.
+    ///
+    /// Нужен для сериализации: раньше форматирование дублировалось в
+    /// двух местах, и roundtrip Адреса терялся именно из-за того, что
+    /// читающая и пишущая стороны делали разное.
+    pub fn to_text(&self) -> String {
+        if self.is_v6 {
+            format!("{}/{}", std::net::Ipv6Addr::from(self.addr), self.prefix)
+        } else {
+            let o = &self.addr[..4];
+            format!("{}.{}.{}.{}/{}", o[0], o[1], o[2], o[3], self.prefix)
+        }
+    }
 }
 
 /// Ошибка разбора конфига.
@@ -99,6 +132,12 @@ pub enum ConfigError {
     BadCidr,
     MissingField(&'static str),
     BadValue(&'static str),
+    /// `PublicKey` в конфиге не совпадает с производным от `PrivateKey`.
+    ///
+    /// Отдельный вариант, потому что это самая частая ошибка при
+    /// ручной правке конфига, и молчаливый выбор одного из двух
+    /// ключей означал бы, что человек ищет проблему не там.
+    PublicKeyMismatch,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -108,6 +147,10 @@ impl std::fmt::Display for ConfigError {
             ConfigError::BadCidr => write!(f, "invalid CIDR"),
             ConfigError::MissingField(k) => write!(f, "missing field: {k}"),
             ConfigError::BadValue(k) => write!(f, "invalid value for field: {k}"),
+            ConfigError::PublicKeyMismatch => write!(
+                f,
+                "PublicKey does not match the key derived from PrivateKey"
+            ),
         }
     }
 }
@@ -123,6 +166,7 @@ impl Config {
         Self {
             private_key: private,
             public_key: public_key(&secret),
+            address: Vec::new(),
             mtu: 1420,
             listen_port: port,
             padding: true,
@@ -145,6 +189,7 @@ impl Config {
         let mut cfg = Config {
             private_key: [0u8; 32],
             public_key: [0u8; 32],
+            address: Vec::new(),
             mtu: 1420,
             listen_port: 0,
             padding: true,
@@ -154,6 +199,7 @@ impl Config {
         let mut peers = Vec::new();
         let mut in_peer = false;
         let mut have_private = false;
+        let mut stated_public: Option<[u8; 32]> = None;
         let mut current: Option<Peer> = None;
 
         for raw_line in text.lines() {
@@ -207,8 +253,21 @@ impl Config {
                         cfg.private_key = parse_b64_key(v)?;
                         have_private = true;
                     }
-                    "PublicKey" => cfg.public_key = parse_b64_key(v)?,
-                    "MTU" => cfg.mtu = v.parse().map_err(|_| ConfigError::BadValue("MTU"))?,
+                    "PublicKey" => stated_public = Some(parse_b64_key(v)?),
+                    "Address" => {
+                        cfg.address = v
+                            .split(',')
+                            .map(|s| Cidr::parse(s.trim()))
+                            .collect::<Result<Vec<_>, _>>()?
+                    }
+                    "MTU" => {
+                        let mtu: u16 =
+                            v.parse().map_err(|_| ConfigError::BadValue("MTU"))?;
+                        if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
+                            return Err(ConfigError::BadValue("MTU"));
+                        }
+                        cfg.mtu = mtu;
+                    }
                     "ListenPort" => {
                         cfg.listen_port = v.parse().map_err(|_| ConfigError::BadValue("ListenPort"))?
                     }
@@ -234,7 +293,32 @@ impl Config {
         if !have_private {
             return Err(ConfigError::MissingField("PrivateKey"));
         }
-        cfg.public_key = public_key(&StaticSecret::from(cfg.private_key));
+
+        // Публичный ключ выводится из приватного — он не независимая
+        // величина, а функция от него. Раньше он просто перезаписывался,
+        // и указанный в конфиге `PublicKey` молча игнорировался: опечатка
+        // в нём давала бы конфиг, который выглядит рабочим, но на
+        // handshake не сойдётся ни с кем.
+        //
+        // Теперь расхождение — ошибка. Если поля нет, ключ просто
+        // выводится, как раньше.
+        let derived = public_key(&StaticSecret::from(cfg.private_key));
+        if let Some(stated) = stated_public {
+            if stated != derived {
+                return Err(ConfigError::PublicKeyMismatch);
+            }
+        }
+        cfg.public_key = derived;
+
+        // Пир с нулевым публичным ключом — это не «пир без ключа»,
+        // это опечатка: base64 из тридцати двух нулей. Такой конфиг
+        // принимался и молча не работал.
+        for p in &peers {
+            if p.public_key == [0u8; 32] {
+                return Err(ConfigError::BadValue("Peer.PublicKey"));
+            }
+        }
+
         Ok((cfg, peers))
     }
 
@@ -245,7 +329,14 @@ impl Config {
         let mut s = String::new();
         s.push_str("[Interface]\n");
         s.push_str(&format!("PrivateKey = {}\n", enc.encode(self.private_key)));
-        s.push_str("Address = 10.0.0.1/24\n");
+        s.push_str(&format!("PublicKey = {}\n", enc.encode(self.public_key)));
+        // Адрес пишется из поля, а не константой. Константа
+        // «10.0.0.1/24» была прямой ложью: парсер её игнорировал,
+        // поэтому сохранение и перечитывание конфига меняли адрес.
+        if !self.address.is_empty() {
+            let ips: Vec<String> = self.address.iter().map(|c| c.to_text()).collect();
+            s.push_str(&format!("Address = {}\n", ips.join(", ")));
+        }
         s.push_str(&format!("MTU = {}\n", self.mtu));
         if self.listen_port != 0 {
             s.push_str(&format!("ListenPort = {}\n", self.listen_port));
@@ -260,22 +351,7 @@ impl Config {
             if let Some(psk) = &p.preshared_key {
                 s.push_str(&format!("PresharedKey = {}\n", enc.encode(psk)));
             }
-            let ips: Vec<String> = p
-                .allowed_ips
-                .iter()
-                .map(|c| {
-                    if c.is_v6 {
-                        format!(
-                            "{}/{}",
-                            std::net::Ipv6Addr::from(c.addr),
-                            c.prefix
-                        )
-                    } else {
-                        let o = &c.addr[..4];
-                        format!("{}.{}.{}.{}/{}", o[0], o[1], o[2], o[3], c.prefix)
-                    }
-                })
-                .collect();
+            let ips: Vec<String> = p.allowed_ips.iter().map(|c| c.to_text()).collect();
             s.push_str(&format!("AllowedIPs = {}\n", ips.join(", ")));
         }
         s
@@ -365,6 +441,91 @@ mod tests {
         let text = format!("[Interface]\nPrivateKey = {sk}\n");
         let (cfg, _) = Config::parse(&text).unwrap();
         assert_eq!(base64::engine::general_purpose::STANDARD.encode(cfg.public_key), pk);
+    }
+
+    #[test]
+    fn mismatched_public_key_is_rejected() {
+        // Раньше PublicKey просто перезаписывался производным, и опечатка
+        // в конфиге оставалась незамеченной: конфиг выглядел рабочим, но
+        // не сошёлся бы ни с кем.
+        let (sk, _) = generate_keys();
+        let (_, other_pk) = generate_keys();
+        let text = format!("[Interface]\nPrivateKey = {sk}\nPublicKey = {other_pk}\n");
+        assert_eq!(
+            Config::parse(&text).unwrap_err(),
+            ConfigError::PublicKeyMismatch
+        );
+    }
+
+    #[test]
+    fn matching_public_key_is_accepted() {
+        let (sk, pk) = generate_keys();
+        let text = format!("[Interface]\nPrivateKey = {sk}\nPublicKey = {pk}\n");
+        let (cfg, _) = Config::parse(&text).unwrap();
+        assert_eq!(cfg.public_key, parse_b64_key(&pk).unwrap());
+    }
+
+    #[test]
+    fn zero_peer_public_key_is_rejected() {
+        // Нулевой ключ — это опечатка, а не «пир без ключа».
+        let (sk, _) = generate_keys();
+        let zero = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        let text = format!("[Interface]\nPrivateKey = {sk}\n\n[Peer]\nPublicKey = {zero}\n");
+        assert_eq!(
+            Config::parse(&text).unwrap_err(),
+            ConfigError::BadValue("Peer.PublicKey")
+        );
+    }
+
+    #[test]
+    fn mtu_outside_legal_range_is_rejected() {
+        let (sk, _) = generate_keys();
+        for bad in ["0", "1", "575", "1501", "65535"] {
+            let text = format!("[Interface]\nPrivateKey = {sk}\nMTU = {bad}\n");
+            assert_eq!(
+                Config::parse(&text).unwrap_err(),
+                ConfigError::BadValue("MTU"),
+                "MTU = {bad} должен быть отвергнут"
+            );
+        }
+        for good in [576u16, 1420, 1500] {
+            let text = format!("[Interface]\nPrivateKey = {sk}\nMTU = {good}\n");
+            let (cfg, _) = Config::parse(&text).unwrap();
+            assert_eq!(cfg.mtu, good);
+        }
+    }
+
+    #[test]
+    fn address_survives_roundtrip() {
+        // Раньше сериализация писала фиксированный `10.0.0.1/24`, а
+        // парсер его игнорировал: после «сохранить и перечитать» адрес
+        // менялся на другой.
+        let (sk, _) = generate_keys();
+        let text = format!(
+            "[Interface]\nPrivateKey = {sk}\nAddress = 10.66.66.1/24, fd00::1/64\n"
+        );
+        let (cfg, _) = Config::parse(&text).unwrap();
+        assert_eq!(cfg.address.len(), 2);
+
+        let out = cfg.to_wireguard_format(&[]);
+        let (cfg2, _) = Config::parse(&out).unwrap();
+        assert_eq!(cfg2.address.len(), 2, "адреса должны пережить roundtrip");
+        assert_eq!(cfg2.address[0].to_text(), "10.66.66.1/24");
+        assert_eq!(cfg2.address[1].to_text(), "fd00::1/64");
+    }
+
+    #[test]
+    fn serialized_public_key_matches_private() {
+        // Сериализация обязана писать согласованную пару, иначе её же
+        // собственный парсер отвергнет собственный вывод.
+        let (sk, _) = generate_keys();
+        let text = format!("[Interface]\nPrivateKey = {sk}\nAddress = 10.0.0.1/24\n");
+        let (cfg, _) = Config::parse(&text).unwrap();
+        let out = cfg.to_wireguard_format(&[]);
+        assert!(
+            Config::parse(&out).is_ok(),
+            "вывод to_wireguard_format обязан быть разбираем:\n{out}"
+        );
     }
 
     #[test]

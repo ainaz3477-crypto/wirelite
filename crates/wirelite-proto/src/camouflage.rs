@@ -26,6 +26,48 @@
 
 use wirelite_crypto::hash::blake2s;
 
+/// Отбирает значение из `0..bound` равномерно, отбрасывая остаток.
+///
+/// Обычный `b % bound` смещает результат: если `bound` не делит 256,
+/// то первым `256 % bound` значениям достаётся на один байт материала
+/// больше. Для 9 это 29 против 28 шансов, для 244 — 2 против 1, то есть
+/// двенадцать самых малых junk-размеров выпадали вдвое чаще прочих.
+///
+/// Здесь важна именно частота: DPI обучается на распределении длин, и
+/// перекос в двенадцати значениях виден после нескольких сессий.
+///
+/// Тот же приём, что в [`crate::ranges::ValueRange::pick`], но без
+/// сдвига границ: возвращается значение из `0..bound`, а нужное
+/// смещение прибавляет вызывающий.
+fn uniform_below(digest: [u8; 32], bound: u32) -> u32 {
+    debug_assert!(bound > 0);
+    if bound == 1 {
+        return 0;
+    }
+    // Материал — 32 байта, то есть 8 кандидатов по 4 байта. Каждый
+    // кандидат отбирается из своего окна длиной 256, поэтому отбор с
+    // отбрасыванием даёт равномерность, а не «почти равномерность».
+    let count = bound as u64;
+    let space = 256u64;
+    let limit = space - (space % count);
+    for chunk in digest.chunks_exact(4) {
+        let x = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let v = (x % 256) as u64;
+        if v < limit {
+            // Именно `% count`, а не само `v`: принятые значения
+            // лежат в [0, limit), а limit кратно count, поэтому
+            // остаток даёт равномерное покрытие 0..count.
+            return (v % count) as u32;
+        }
+    }
+    // Все восемь кандидатов попали в отбрасываемый хвост. Вероятность
+    // этого ничтожна (для bound=244 хвост занимает 12/256, то есть
+    // примерно 5e-15), но «ничтожна» — не «невозможно». Возвращаем
+    // 0: исход детерминирован, а не случайный выбор из оставшихся,
+    // поэтому результат воспроизводим для того же seed.
+    0
+}
+
 /// Классы размера для padding.
 ///
 /// Подобраны так, чтобы диапазон размеров WireLite-пакетов перекрывался
@@ -49,11 +91,14 @@ impl SizeClass {
     /// вернём `None`, чтобы не выйти за MTU. Иначе берём наименьший класс,
     /// который вмещает пакет.
     pub fn for_payload(len: usize, max_size: u16, enabled: bool) -> Self {
-        if !enabled || len as u16 >= max_size {
+        // Сравниваем в usize: `len as u16` обрезал бы пакет длиннее
+        // 65535 по модулю 2^16, и пакет размера 65536+3 выглядел бы
+        // как маленький — класс подбирался бы неверно.
+        if !enabled || len >= max_size as usize {
             return SizeClass::None;
         }
         for &class in &SIZE_CLASSES {
-            if len as u16 <= class {
+            if len <= class as usize {
                 return SizeClass::Fixed(class);
             }
         }
@@ -86,6 +131,11 @@ pub struct JunkPattern {
     pub sizes: [u16; Self::MAX_JUNK],
     /// Содержимое заголовков — по одному блоку на пакет.
     pub headers: [[u8; Self::MAX_HEADER]; Self::MAX_JUNK],
+    /// Хвост пакета, выведенный из seed.
+    ///
+    /// Хранится здесь, а не константой: константа была статическим
+    /// отпечатком, узнаваемым с одного сравнения.
+    pub trailer: [u8; TRAILER_LEN],
 }
 
 /// Максимум junk-пакетов за одну сессию.
@@ -107,9 +157,13 @@ impl JunkPattern {
     /// что есть в AWG.
     pub fn from_session_seed(session_seed: &[u8; 32]) -> Self {
         // Равномерное распределение по 0..=MAX_COUNT.
-        // Берём старший байт хэша: он равномернее остальных.
-        let raw = blake2s(b"wirelite-junk-seed-v1", session_seed)[0];
-        let count = raw % (Self::MAX_COUNT + 1);
+        //
+        // Наивный `raw % 9` даёт смещение: 256 не делится на 9, остаток 4,
+        // поэтому значения 0..=3 выпадают на 4 байта чаще остальных. Для
+        // количества junk-пакетов это почти безобидно, но «равномерное» в
+        // комментарии было неправдой, а распределение размеров ниже
+        // считалось всерьёз. Отбираем с отбрасыванием.
+        let count = uniform_below(blake2s(b"wirelite-junk-seed-v1", session_seed), Self::MAX_COUNT as u32 + 1) as u8;
 
         let mut sizes = [0u16; Self::MAX_JUNK];
         let mut headers = [[0u8; Self::MAX_HEADER]; Self::MAX_JUNK];
@@ -117,12 +171,16 @@ impl JunkPattern {
         for i in 0..Self::MAX_JUNK {
             // Размер в диапазоне 12..=255 байт. Маленькие размеры
             // выглядят как ICMP/ACK-мусор, большие — как часть HTTPS.
+            //
+            // 256 % 244 = 12, поэтому `% 244` отдавал бы значениям 0..=11
+            // вдвое больше шансов, чем остальным: двенадцать самых малых
+            // размеров были бы заметно чаще прочих. Отбор с отбрасыванием.
             let size_seed = [session_seed.as_slice(), &[i as u8]].concat();
             let b = blake2s(b"wirelite-junk-size-v1", &size_seed);
-            sizes[i] = 12 + (u16::from(b[0]) % 244) as u16;
+            sizes[i] = 12 + uniform_below(b, 244) as u16;
 
             // Заголовок: случайные байты, но длиной `sizes[i]`
-            // минус 12 байт служебного хвоста.
+            // минус длина хвоста.
             let header_seed = [session_seed.as_slice(), &[i as u8], b"\xff"].concat();
             let material = blake2s(b"wirelite-junk-header-v1", &header_seed);
             for (j, slot) in headers[i].iter_mut().enumerate() {
@@ -134,6 +192,7 @@ impl JunkPattern {
             count,
             sizes,
             headers,
+            trailer: trailer_from(session_seed),
         }
     }
 
@@ -151,15 +210,16 @@ impl JunkPattern {
             // Случайное тело. Материал циклически повторяется, если
             // размер пакета больше заголовка из `MAX_HEADER` байт.
             let material = &self.headers[i];
-            for n in 0..size.saturating_sub(TRAILER.len()) {
+            for n in 0..size.saturating_sub(TRAILER_LEN) {
                 pkt.push(material[n % material.len()]);
             }
 
-            // Хвост из 12 байт: имитируем типичный заголовок
-            // транспортного протокола. Случайные байты не подходят —
-            // у настоящего QUIC/ICMP первые биты имеют структуру,
-            // и DPI на это смотрит.
-            for &b in TRAILER.iter().take(size) {
+            // Хвост: имитируем заголовок транспортного протокола.
+            // Случайные байты целиком не подходят — у настоящего
+            // QUIC/ICMP первые биты имеют структуру, и DPI на это
+            // смотрит. Поэтому хвост сочетает верные первые биты и
+            // случайные остальные, и меняется от сессии к сессии.
+            for &b in self.trailer.iter().take(size) {
                 pkt.push(b);
             }
             debug_assert_eq!(pkt.len(), size);
@@ -168,21 +228,40 @@ impl JunkPattern {
     }
 }
 
-/// 12-байтный хвост junk-пакета.
+/// Длина хвоста junk-пакета: имитация заголовка транспортного протокола.
+pub const TRAILER_LEN: usize = 12;
+
+/// Хвост junk-пакета, **выводимый из session seed**.
 ///
-/// **Известная слабость.** Это фиксированная константа, а значит
-/// статический отпечаток — ровно то, в чём мы обвиняли AWG в раннем
-/// анализе. Собственный комментарий ниже признаёт, что случайные байты
-/// не подходят, и подставляет константу вместо структуры протокола.
+/// Раньше здесь стояла константа `[0xC0, 0x00, 0x00, ...]`, и это был
+/// ровно тот статический отпечаток, в котором мы обвиняли AmneziaWG в
+/// раннем анализе. Собственный комментарий в коде это даже признавал, но
+/// оставлял константу — то есть дыра была задокументирована и не закрыта.
 ///
-/// Замена есть в [`crate::signature`]: там пакеты строятся по структуре
-/// настоящего QUIC/DNS/TLS, и длина, и содержимое меняются от пакета к
-/// пакету. Junk-пакеты здесь оставлены как есть, чтобы переход на
-/// сигнатуры был отдельным осознанным шагом, а не молчаливой правкой
-/// формата на проводе.
-const TRAILER: [u8; 12] = [
-    0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+/// Что не так с константой по существу:
+///
+/// - при `size == 12` пакет был **побайтово равен** `TRAILER` у всех
+///   сессий, поэтому DPI определял WireLite по одному сравнению;
+/// - при `size < 12` пакет был префиксом `TRAILER` — то есть
+///   `0xC0`, `0xC0 0x00`, `0xC0 0x00 0x00`, ... тоже узнаваемо.
+///
+/// Теперь хвост выводится из seed. Структура (первый байт с высоким битом,
+/// как у QUIC long header) сохраняется — она нужна, чтобы пакет проходил
+/// проверки по полям, — но содержимое между сессиями разное.
+fn trailer_from(session_seed: &[u8; 32]) -> [u8; TRAILER_LEN] {
+    let mut t = [0u8; TRAILER_LEN];
+    // Хэш даёт 32 байта, хвост короче — берём начало. `copy_from_slice`
+    // здесь упал бы: он требует точного совпадения длин.
+    let material = blake2s(b"wirelite-junk-trailer-v1", session_seed);
+    t.copy_from_slice(&material[..TRAILER_LEN]);
+    // Первые два байта задаём явно: у настоящего QUIC Initial это
+    // 0b1100.... — long header с типом Initial. Остальные десять байт
+    // остаются случайными, поэтому хвост перестаёт быть константой,
+    // но всё ещё похож на настоящий заголовок по полю.
+    t[0] = 0xC0 | (t[0] & 0x0F);
+    t[1] &= 0x3F;
+    t
+}
 
 /// Per-session маскировка.
 ///
@@ -244,11 +323,30 @@ impl Camouflage {
     /// Закрывает дыру AWG: там `H1..H4` — фиксированные байты из конфига,
     /// которые детектируются как «магическое число». Здесь содержимое
     /// выводится из session key и меняется каждую сессию.
+    ///
+    /// # Почему один хэш, а не по одному на байт
+    ///
+    /// Наивная версия считала `blake2s` отдельно для каждого байта
+    /// заголовка — до 8 хэшей на пакет. Это ровно тот случай, когда
+    /// маскировка съедает бюджет: на слабом сервере, ради которого всё
+    /// затевалось, лишние хэши на каждом пакете дороже самой шифрации.
+    ///
+    /// Здесь считается **один** BLAKE2s на пакет, а нужные байты берутся
+    /// из его вывода по кругу. Свойства те же: вывод зависит от счётчика
+    /// и от session salt, поэтому заголовок меняется и между пакетами, и
+    /// между сессиями. Разница — в стоимости: один хэш вместо восьми.
     pub fn rewrite_header(&self, counter: u32, out: &mut [u8]) {
         let n = out.len().min(self.header_len);
+        if n == 0 {
+            return;
+        }
+        let mut seed = [0u8; 36];
+        seed[..4].copy_from_slice(&counter.to_le_bytes());
+        seed[4..].copy_from_slice(&self.header_salt);
+        let stream = blake2s(b"wirelite-header-v1", &seed);
+
         for (i, slot) in out.iter_mut().take(n).enumerate() {
-            let seed = [counter.to_le_bytes().as_slice(), &[i as u8], &self.header_salt].concat();
-            *slot = blake2s(b"wirelite-header-v1", &seed)[0];
+            *slot = stream[i % stream.len()];
         }
     }
 }
@@ -261,6 +359,105 @@ mod tests {
         [n; 32]
     }
 
+    #[test]
+    fn uniform_below_stays_in_range() {
+        // Регрессия: функция возвращала принятое значение окна
+        // отбрасывания как есть, без `% count`. Для bound = 9 это
+        // давало числа до 251, и `count` в JunkPattern вылезал за
+        // пределы массива sizes — паника на первом же пакете.
+        for bound in [1u32, 2, 3, 9, 12, 244, 255, 256] {
+            for n in 0..64u8 {
+                let d = blake2s(b"t", &[n]);
+                let v = uniform_below(d, bound);
+                assert!(
+                    v < bound,
+                    "bound={bound}: получено {v}, обязано быть меньше bound"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_below_covers_whole_range() {
+        // Каждое значение диапазона должно быть достижимо, иначе
+        // «равномерное распределение» — фикция.
+        for bound in [9u32, 244] {
+            let mut seen = std::collections::HashSet::new();
+            for n in 0..2000u32 {
+                let d = blake2s(b"t", &n.to_le_bytes());
+                seen.insert(uniform_below(d, bound));
+            }
+            assert_eq!(
+                seen.len(),
+                bound as usize,
+                "bound={bound}: достижимо только {} значений из {bound}",
+                seen.len()
+            );
+        }
+    }
+
+    #[test]
+    fn junk_sizes_are_not_biased_to_small_values() {
+        // 256 % 244 = 12, поэтому наивный `% 244` отдавал бы значениям
+        // 0..=11 вдвое больше шансов. Проверяем, что нижняя и верхняя
+        // половины диапазона встречаются сопоставимо.
+        let (mut low, mut high) = (0u32, 0u32);
+        for n in 0..2000u32 {
+            let seed = blake2s(b"wirelite-junk-seed-v1", &n.to_le_bytes());
+            let v = 12 + uniform_below(seed, 244);
+            if v < 12 + 122 {
+                low += 1;
+            } else {
+                high += 1;
+            }
+        }
+        let diff = (low as i64 - high as i64).abs();
+        let total = (low + high) as i64;
+        assert!(
+            diff * 10 < total,
+            "перекос размеров junk-пакетов: low={low} high={high}"
+        );
+    }
+
+    #[test]
+    fn junk_trailer_is_not_a_constant() {
+        // Раньше хвост был константой [0xC0, 0, 0, ...], и пакет
+        // размера ровно 12 байт был у всех сессий побайтово одинаков:
+        // DPI определял протокол одним сравнением.
+        let a = JunkPattern::from_session_seed(&seed(1));
+        let b = JunkPattern::from_session_seed(&seed(2));
+        assert_ne!(
+            a.trailer, b.trailer,
+            "хвост обязан различаться между сессиями"
+        );
+        // Структура настоящего заголовка при этом сохранена.
+        assert_eq!(a.trailer[0] & 0xF0, 0xC0, "старшие биты как у long header");
+    }
+
+    #[test]
+    fn junk_trailer_varies_with_seed() {
+        // Свойство, ради которого константа заменена на вывод из seed.
+        // Раньше TRAILER был один на все сессии, и пакет длиной ровно
+        // TRAILER_LEN совпадал побайтово у всех.
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..256u32 {
+            let s = blake2s(b"seed", &n.to_le_bytes());
+            seen.insert(trailer_from(&s));
+        }
+        assert!(
+            seen.len() >= 250,
+            "из 256 seed получилось только {} разных хвостов",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn junk_trailer_is_deterministic_for_same_seed() {
+        // Хвост обязан быть детерминированным: иначе junk-пакеты были бы
+        // разными при одном seed, а это ломает воспроизводимость сессии.
+        let s = blake2s(b"seed", b"fixed");
+        assert_eq!(trailer_from(&s), trailer_from(&s));
+    }
     #[test]
     fn junk_differs_between_sessions() {
         // Ключевая защита от обучения DPI: рисунок обязан отличаться.

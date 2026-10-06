@@ -124,7 +124,20 @@ impl Keys {
     /// ничего не исправит. Ровно как в WireGuard: обе стороны
     /// вычисляют одну пару, и каждая использует один ключ на отправку,
     /// другой на приём.
-    fn derive(psk: &[u8], side: Side) -> Self {
+    ///
+    /// # Соль для nonce берётся извне, а не из ключа
+    ///
+    /// Раньше соль вычислялась как `key[..8]`. Это давало **повтор
+    /// nonce**: ключ и соль выводятся из PSK детерминированно, поэтому
+    /// второй запуск с тем же PSK воспроизводил ту же пару ключей, ту
+    /// же соль и тот же счётчик с нуля. Соль для nonce обязана быть
+    /// уникальна на сессию — именно это и написано в SPEC.md, а не
+    /// «уникальна на ключ».
+    ///
+    /// Теперь соль приходит аргументом. По-настоящему её приносит
+    /// handshake (этап 4); на этом этапе оператор задаёт её руками,
+    /// что честнее, чем молча переиспользовать одну и ту же.
+    fn derive(psk: &[u8], side: Side, salt_a: [u8; 8], salt_b: [u8; 8]) -> Self {
         let (k1, k2) = derive_direction_keys(psk, KDF_SALT);
 
         // Сторона b использует ключи наоборот. Ошибка здесь выглядит
@@ -134,15 +147,16 @@ impl Keys {
             Side::B => (k2, k1),
         };
 
-        // Соль для nonce берётся из своего ключа: у отправки и приёма
-        // она обязана различаться, иначе первая же пара пакетов
-        // получит одинаковый nonce, а это катастрофическая потеря
-        // стойкости AEAD.
+        let (send_salt, recv_salt) = match side {
+            Side::A => (salt_a, salt_b),
+            Side::B => (salt_b, salt_a),
+        };
+
         Keys {
             send,
             recv,
-            send_salt: salt_from(&send),
-            recv_salt: salt_from(&recv),
+            send_salt,
+            recv_salt,
         }
     }
 }
@@ -151,10 +165,14 @@ impl Keys {
 /// не секрет, она определяет, что стороны выведут одну и ту же пару.
 const KDF_SALT: &[u8] = b"wirelite-session-v1";
 
-/// Первые 8 байт ключа как соль для nonce.
-fn salt_from(key: &[u8; KEY_LEN]) -> [u8; 8] {
+/// Генерирует 8 байт соли для nonce.
+fn random_salt() -> [u8; 8] {
+    use rand_core::RngCore;
     let mut s = [0u8; 8];
-    s.copy_from_slice(&key[..8]);
+    // `fill_bytes` у OS-источника паникует сам, если система не смогла
+    // дать энтропию. Молча подставлять нули здесь нельзя: все нули —
+    // это тоже «соль», и повтор nonce станет систематическим.
+    wirelite_crypto::OsRng.fill_bytes(&mut s);
     s
 }
 
@@ -214,9 +232,13 @@ fn pump_out(
                 let c = counters.encrypted.fetch_add(1, Ordering::Relaxed) + 1;
                 counters.bytes.fetch_add(n as u64, Ordering::Relaxed);
                 if c <= 3 || c % 100 == 0 {
-                    println!("[out] {n} байт -> {on_wire_len} байт на проводе -> {peer} (всего {c})", on_wire_len = on_wire.len());
+                    let wire = on_wire.len();
+                    println!(
+                        "[out] {n} байт -> {wire} байт на проводе -> {peer} (всего {c})"
+                    );
                 }
-            }            Err(e) => return Err(format!("UDP send: {e}")),
+            }
+            Err(e) => return Err(format!("UDP send: {e}")),
         }
     }
     Ok(())
@@ -317,8 +339,32 @@ fn pump_in(
     Ok(())
 }
 
-fn run(bind_port: u16, peer: SocketAddr, psk: &[u8], side: Side, padding: bool) -> Result<(), String> {
-    let keys = Keys::derive(psk, side);
+/// Параметры релея, собранные в структуру.
+///
+/// Восемь отдельных аргументов у `run` давали предупреждение clippy, но
+/// дело не в числе: соли и примитив — это свойства сессии, а не
+/// разрозненные параметры вызова.
+struct Config {
+    bind_port: u16,
+    peer: SocketAddr,
+    side: Side,
+    padding: bool,
+    salt_a: [u8; 8],
+    salt_b: [u8; 8],
+    aead: wirelite_crypto::aead::AeadKind,
+}
+
+fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
+    let Config {
+        bind_port,
+        peer,
+        side,
+        padding,
+        salt_a,
+        salt_b,
+        aead,
+    } = cfg;
+    let keys = Keys::derive(psk, side, salt_a, salt_b);
 
     let tun = Arc::new(TunDevice::open("").map_err(|e| format!("TUN: {e}"))?);
     let socket = Arc::new(
@@ -360,7 +406,7 @@ fn run(bind_port: u16, peer: SocketAddr, psk: &[u8], side: Side, padding: bool) 
         seed,
         padding,
         TUNNEL_MTU,
-        wirelite_crypto::aead::default_aead(),
+        aead,
     );
     let mut rx = Session::with_aead(
         &keys.recv,
@@ -369,16 +415,16 @@ fn run(bind_port: u16, peer: SocketAddr, psk: &[u8], side: Side, padding: bool) 
         seed,
         padding,
         TUNNEL_MTU,
-        wirelite_crypto::aead::default_aead(),
+        aead,
     );
 
     println!(
-        "[relay] сторона {:?}, AEAD {}, MTU {}, паддинг {}",
-        side,
+        "[relay] сторона {side:?}, AEAD {}, MTU {}, паддинг {}",
         tx.aead().name(),
         TUNNEL_MTU,
         if padding { "вкл" } else { "выкл" }
     );
+    println!("[relay] соль a {}, соль b {}", hex(&salt_a), hex(&salt_b));
     println!("[relay] TUN {}, UDP :{bind_port} -> {peer}", tun.name());
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -438,7 +484,17 @@ fn main() {
     // и не годится в позиции значения внутри match.
     let usage = || -> ! {
         eprintln!("использование:");
-        eprintln!("  relay <bind-port> <peer:port> <psk-hex> <a|b> [--pad]");
+        eprintln!("  relay <bind-port> <peer:port> <psk-hex> <a|b> [флаги]");
+        eprintln!();
+        eprintln!("флаги:");
+        eprintln!("  --pad               включить padding по size-классам");
+        eprintln!("  --aead chacha|gcm   примитив (по умолчанию по железу)");
+        eprintln!("  --salt-a <hex16>    соль для nonce стороны a");
+        eprintln!("  --salt-b <hex16>    соль для nonce стороны b");
+        eprintln!();
+        eprintln!("Без --salt-* соли случайны и печатаются. Второй запуск с");
+        eprintln!("тем же PSK обязан использовать НОВУЮ соль, иначе ключ,");
+        eprintln!("соль и счётчик совпадут и nonce повторится.");
         std::process::exit(2);
     };
 
@@ -483,7 +539,53 @@ fn main() {
     };
     let padding = args.iter().any(|a| a == "--pad");
 
-    match run(bind_port, peer, &psk, side, padding) {
+    // AEAD по умолчанию выбирается по железу каждой стороны. На
+    // гетерогенных пирах (ARM без AES ↔ x86 с AES) стороны выберут
+    // разное и не поймут друг друга, поэтому примитив задаётся явно.
+    // Согласование примитива — задача handshake (этап 4).
+    let aead = match flag_value(&args, "--aead") {
+        None => wirelite_crypto::aead::default_aead(),
+        Some("chacha") => wirelite_crypto::aead::AeadKind::ChaCha20Poly1305,
+        Some("gcm") => wirelite_crypto::aead::AeadKind::Aes256Gcm,
+        Some(v) => {
+            eprintln!("--aead: ожидается chacha или gcm, получили {v:?}");
+            usage();
+        }
+    };
+
+    let salt_a = match flag_value(&args, "--salt-a") {
+        Some(v) => match parse_salt(v) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("--salt-a: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => random_salt(),
+    };
+    let salt_b = match flag_value(&args, "--salt-b") {
+        Some(v) => match parse_salt(v) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("--salt-b: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => random_salt(),
+    };
+
+    match run(
+        &psk,
+        Config {
+            bind_port,
+            peer,
+            side,
+            padding,
+            salt_a,
+            salt_b,
+            aead,
+        },
+    ) {
         Ok(()) => println!("[relay] остановлен"),
         Err(e) => {
             eprintln!("[relay] ошибка: {e}");
@@ -491,4 +593,29 @@ fn main() {
         }
     }
     let _ = std::io::stdout().flush();
+}
+
+/// Значение флага вида `--имя значение`.
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).map(|s| s.as_str())
+}
+
+/// Разбирает соль: ровно 8 байт в hex.
+fn parse_salt(s: &str) -> Result<[u8; 8], String> {
+    let v = from_hex(s)?;
+    if v.len() != 8 {
+        return Err(format!(
+            "соль должна быть 8 байт (16 hex-символов), получили {}",
+            v.len()
+        ));
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&v);
+    Ok(out)
+}
+
+/// Печатает байты как hex.
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }

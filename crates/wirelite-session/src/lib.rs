@@ -20,11 +20,25 @@
 //!   живут дольше одной операции.
 
 use wirelite_crypto::aead::{Aead, AeadKind, Key, KeyInit, Nonce, default_aead};
-use wirelite_crypto::{KEY_LEN, TAG_LEN, TRANSPORT_HEADER_LEN};
+use wirelite_crypto::{KEY_LEN, MAX_AEAD_PAYLOAD, MAX_PACKET_SIZE, TAG_LEN, TRANSPORT_HEADER_LEN};
 use wirelite_proto::camouflage::{Camouflage, SizeClass};
+use zeroize::Zeroize;
 
 /// Максимум пакетов в одном батче.
 pub const MAX_BATCH: usize = 32;
+
+/// Верхняя граница счётчика отправки.
+///
+/// **Почему не `u32::MAX`.** Счётчик входит в nonce, и повтор nonce под
+/// тем же ключом ломает AEAD катастрофически. `wrapping_add` на `u32`
+/// после 2^32 пакетов вернул бы счётчик к нулю с той же солью — то есть
+/// повтор. При 100 тыс. пакетов в секунду 2^32 набирается за ~12 часов,
+/// так что это не теоретическая проблема.
+///
+/// Дальше этой границы сессия обязана переkeyиться (этап 4). Пока rekey
+/// не реализован, `seal_into` возвращает [`SealError::CounterExhausted`]
+/// и перестаёт шифровать: лучше отказ, чем повтор nonce.
+pub const MAX_SEND_COUNTER: u32 = u32::MAX - 1;
 
 /// Буфер для батчевой обработки.
 ///
@@ -34,11 +48,16 @@ pub struct BatchBuffer {
     packets: Vec<Vec<u8>>,
     /// Позиция следующего свободного слота.
     next: usize,
+    /// Размер, до которого заранее резервируем память в слоте.
+    ///
+    /// Хранится здесь, потому что слот создаётся один раз, а резервировать
+    /// надо на каждый пакет заново.
+    max_packet: usize,
 }
 
 impl Default for BatchBuffer {
     fn default() -> Self {
-        Self::new(wirelite_crypto::MAX_PACKET_SIZE)
+        Self::new(MAX_PACKET_SIZE)
     }
 }
 
@@ -47,9 +66,17 @@ impl BatchBuffer {
     pub fn new(max_packet: usize) -> Self {
         let mut packets = Vec::with_capacity(MAX_BATCH);
         for _ in 0..MAX_BATCH {
-            packets.push(Vec::with_capacity(max_packet + TAG_LEN));
+            // Запас на заголовок и тег — иначе первый же пакет в классе
+            // 1440 вылезет за зарезервированное и вызовет перевыделение.
+            packets.push(Vec::with_capacity(
+                max_packet + TRANSPORT_HEADER_LEN + TAG_LEN,
+            ));
         }
-        Self { packets, next: 0 }
+        Self {
+            packets,
+            next: 0,
+            max_packet,
+        }
     }
 
     /// Возвращает индекс свободного слота под пакет длиной `len`.
@@ -73,7 +100,11 @@ impl BatchBuffer {
 
         let slot = &mut self.packets[idx];
         slot.clear();
-        slot.reserve(len);
+        // Резервируем с запасом на паддинг, иначе пакет, выросший до
+        // размера класса, вызовет realloc прямо в горячем пути — то
+        // есть на каждом байте трафика. Запас берём от `max_packet`,
+        // который не меньше потолка маскировки.
+        slot.reserve(len.max(self.max_packet));
         idx
     }
 
@@ -170,6 +201,14 @@ pub fn open_packet<'a>(
     if result.is_ok() {
         buf.truncate(TRANSPORT_HEADER_LEN);
         buf.extend_from_slice(&body);
+    } else {
+        // При неудачной проверке тега `body` содержит НЕАУТЕНТИФИЦИРОВАННЫЙ
+        // открытый текст: это выходные данные дешифратора, полученные под
+        // чужим или испорченным ключом. Оставлять их в буфере нельзя —
+        // буфер возвращается в `scratch` и переиспользуется под следующий
+        // пакет, то есть непроверенные данные переживают проверку и живут
+        // в памяти дальше. Затираем.
+        body.zeroize();
     }
     *scratch = body;
 
@@ -182,6 +221,18 @@ pub fn open_packet<'a>(
 pub enum SealError {
     TooShort,
     AuthFailed,
+    /// Пакет длиннее, чем влезает в один AEAD-пакет.
+    ///
+    /// Отдельный вариант, а не `AuthFailed`: это ошибка вызывающего, и
+    /// молча обрезать пакет нельзя — потеряется его хвост.
+    PayloadTooLarge {
+        /// Длина входного пакета.
+        len: usize,
+        /// Что влезает.
+        max: usize,
+    },
+    /// Счётчик отправки исчерпан: без rekey продолжение даст повтор nonce.
+    CounterExhausted,
 }
 
 impl std::fmt::Display for SealError {
@@ -189,6 +240,10 @@ impl std::fmt::Display for SealError {
         match self {
             SealError::TooShort => write!(f, "packet too short"),
             SealError::AuthFailed => write!(f, "AEAD authentication failed"),
+            SealError::PayloadTooLarge { len, max } => {
+                write!(f, "payload {len} bytes exceeds AEAD limit {max}")
+            }
+            SealError::CounterExhausted => write!(f, "send counter exhausted, rekey required"),
         }
     }
 }
@@ -227,8 +282,20 @@ pub struct Session {
     /// Нужен, потому что тег должен оказаться сразу за payload, а
     /// `encrypt_in_place` дописывает его в конец всего `Vec`. Отдельный
     /// буфер позволяет не аллоцировать на каждый пакет.
+    ///
+    /// Затирается при drop. Буфер регулярно содержит то, что не прошло
+    /// проверку тега, то есть данные, полученные под чужим ключом;
+    /// оставлять их в куче до следующего выделения незачем.
     scratch: Vec<u8>,
     camo: Camouflage,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Открытый текст последнего пакета и результат неудачной
+        // проверки тега не должны переживать сессию в памяти.
+        self.scratch.zeroize();
+    }
 }
 
 impl Session {
@@ -283,7 +350,27 @@ impl Session {
     }
 
     /// Шифрует исходящий пакет в батч-буфер.
+    ///
+    /// # Ошибки
+    ///
+    /// - [`SealError::PayloadTooLarge`] — пакет не помещается в
+    ///   [`MAX_AEAD_PAYLOAD`]. Раньше такой пакет молча уходил в сеть
+    ///   длиннее MTU и разваливался на фрагменты: 12 + 1490 + 16 = 1518
+    ///   при потолке 1500. Проверка обязана быть здесь, а не у вызывающего.
+    /// - [`SealError::CounterExhausted`] — счётчик исчерпан, нужен rekey.
     pub fn seal_into(&mut self, payload: &[u8], batch: &mut BatchBuffer) -> Result<usize, SealError> {
+        if payload.len() > MAX_AEAD_PAYLOAD {
+            return Err(SealError::PayloadTooLarge {
+                len: payload.len(),
+                max: MAX_AEAD_PAYLOAD,
+            });
+        }
+        // Счётчик входит в nonce. Переход через границу означал бы
+        // повтор nonce под тем же ключом, поэтому останавливаемся.
+        if self.send_counter >= MAX_SEND_COUNTER {
+            return Err(SealError::CounterExhausted);
+        }
+
         let counter = self.send_counter;
         let idx = batch.take_slot(TRANSPORT_HEADER_LEN + payload.len());
 
@@ -342,8 +429,21 @@ impl Session {
     fn check_replay(&mut self, counter: u32) -> bool {
         const WINDOW: u64 = 64;
 
-        // Первый пакет сессии: окна ещё нет, любой счётчик принимается.
+        // Первый пакет сессии обязан иметь счётчик 0.
+        //
+        // Раньше здесь принимался ЛЮБОЙ счётчик, и это был DoS: атакующий
+        // первым присылает пакет с `counter = u32::MAX`, он принимается,
+        // становится `recv_max`, и все настоящие пакеты (0, 1, 2, ...)
+        // оказываются за пределами окна в 64 — то есть отбрасываются
+        // до конца сессии. Сессия не поднимается вообще.
+        //
+        // Требование «первый счётчик равен 0» не сужает протокол:
+        // отправитель всегда стартует с 0 (см. `send_counter`), а
+        // согласование счётчиков — задача handshake (этап 4).
         if !self.recv_started {
+            if counter != 0 {
+                return false;
+            }
             self.recv_started = true;
             self.recv_max = counter;
             self.recv_window = 1;
@@ -534,8 +634,15 @@ mod tests {
             tx.seal_into(format!("packet {i}").as_bytes(), &mut batch).unwrap();
             packets.push(batch.ready()[0].clone());
         }
-        // Принимаем в обратном порядке — окно должно это пережить.
-        for i in (0..5).rev() {
+        // Первым обязан прийти счётчик 0: сессия не поднимается с
+        // произвольного счётчика, иначе её можно не поднять вообще
+        // (см. `first_packet_must_have_counter_zero`).
+        let mut p0 = packets[0].clone();
+        assert!(rx.open(&mut p0).is_ok(), "packet 0 should be accepted first");
+
+        // Дальше порядок может быть произвольным в пределах окна —
+        // так и работает переупорядочивание в сети.
+        for i in (1..5).rev() {
             let mut p = packets[i].clone();
             assert!(rx.open(&mut p).is_ok(), "packet {i} should be accepted");
         }
@@ -569,17 +676,23 @@ mod tests {
     }
 
     #[test]
-    fn oversized_payload_bypasses_padding() {
-        let (mut tx, _) = session_pair(6);
+    fn payload_above_size_class_skips_padding_but_still_fits_the_wire() {
+        let (mut tx, mut rx) = session_pair(6);
         // Больше max_size (1440) — паддинга быть не должно, иначе пакет
-        // ушёл бы за MTU и сломал PMTUD.
-        let payload = vec![1u8; 1490];
+        // ушёл бы за MTU и сломал PMTUD. Но он всё равно обязан влезать
+        // в `MAX_AEAD_PAYLOAD`, иначе на проводе получится 1518 байт.
+        let payload = vec![1u8; 1450];
         let mut batch = BatchBuffer::default();
         tx.seal_into(&payload, &mut batch).unwrap();
-        assert_eq!(
-            batch.ready()[0].len(),
-            TRANSPORT_HEADER_LEN + payload.len() + TAG_LEN
-        );
+        let wire = batch.ready()[0].clone();
+        // Без паддинга: ровно заголовок + payload + тег.
+        assert_eq!(wire.len(), TRANSPORT_HEADER_LEN + payload.len() + TAG_LEN);
+        assert_eq!(wire.len(), 1478);
+
+        // И пакет обязан дойти: получатель не знает про max_size.
+        let mut copy = wire;
+        let (_c, opened) = rx.open(&mut copy).unwrap();
+        assert_eq!(opened, &payload[..]);
     }
 
     #[test]
@@ -644,5 +757,116 @@ mod tests {
         tx.seal_into(b"hello", &mut batch).unwrap();
         let mut wire = batch.ready()[0].clone();
         assert_eq!(rx.open(&mut wire).unwrap_err(), SealError::AuthFailed);
+    }
+
+    #[test]
+    fn oversized_payload_is_rejected_not_truncated() {
+        // Раньше пакет длиннее max_size шёл без паддинга и на проводе
+        // становился 12 + 1490 + 16 = 1518 байт при потолке 1500, то
+        // есть уходил за MTU и разваливался на фрагменты.
+        let (mut tx, _) = session_pair(13);
+        let mut batch = BatchBuffer::default();
+        let payload = vec![1u8; MAX_AEAD_PAYLOAD + 1];
+        assert_eq!(
+            tx.seal_into(&payload, &mut batch).unwrap_err(),
+            SealError::PayloadTooLarge {
+                len: MAX_AEAD_PAYLOAD + 1,
+                max: MAX_AEAD_PAYLOAD
+            }
+        );
+        // Граница проходит: ровно MAX_AEAD_PAYLOAD ещё допустимо.
+        let payload = vec![1u8; MAX_AEAD_PAYLOAD];
+        assert!(tx.seal_into(&payload, &mut batch).is_ok());
+        assert_eq!(batch.ready()[0].len(), MAX_PACKET_SIZE);
+    }
+
+    #[test]
+    fn counter_exhaustion_stops_instead_of_wrapping() {
+        // wrapping_add вернул бы счётчик к нулю с той же солью, то есть
+        // повтор nonce под тем же ключом. Лучше отказ.
+        let (mut tx, _) = session_pair(14);
+        tx.send_counter = MAX_SEND_COUNTER;
+        let mut batch = BatchBuffer::default();
+        assert_eq!(
+            tx.seal_into(b"last", &mut batch).unwrap_err(),
+            SealError::CounterExhausted
+        );
+        assert_eq!(tx.send_counter(), MAX_SEND_COUNTER);
+    }
+
+    #[test]
+    fn first_packet_must_have_counter_zero() {
+        // DoS: атакующий первым присылает counter = u32::MAX, он
+        // принимается как recv_max, и все настоящие пакеты (0, 1, 2)
+        // оказываются за окном в 64 — сессия не поднимается никогда.
+        let (mut tx, mut rx) = session_pair(15);
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"first", &mut batch).unwrap();
+        let wire = batch.ready()[0].clone();
+
+        // Счётчик в заголовке открыт, поэтому подделать его можно, но
+        // тег от этого перестанет сходиться — пакет отвергнут в любом
+        // случае. Здесь проверяем именно порядок: после отказа
+        // настоящий первый пакет обязан пройти.
+        let mut forged = wire.clone();
+        forged[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(rx.open(&mut forged).unwrap_err(), SealError::AuthFailed);
+
+        let mut good = wire.clone();
+        assert!(
+            rx.open(&mut good).is_ok(),
+            "настоящий первый пакет обязан пройти после отказа подделки"
+        );
+    }
+
+    #[test]
+    fn non_zero_first_counter_is_rejected() {
+        // Даже подлинный пакет со счётчиком 2 не должен открывать
+        // сессию: отправитель всегда стартует с нуля.
+        let (mut tx, mut rx) = session_pair(16);
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"a", &mut batch).unwrap();
+        tx.seal_into(b"b", &mut batch).unwrap();
+        tx.seal_into(b"c", &mut batch).unwrap();
+        let third = batch.ready()[2].clone();
+        assert_eq!(u32::from_le_bytes([third[0], third[1], third[2], third[3]]), 2);
+
+        let mut p = third.clone();
+        assert_eq!(
+            rx.open(&mut p).unwrap_err(),
+            SealError::AuthFailed,
+            "первый пакет со счётчиком 2 обязан быть отвергнут"
+        );
+    }
+
+    #[test]
+    fn failed_auth_leaves_no_plaintext_in_scratch() {
+        // При неудачной проверке тега дешифратор выдаёт
+        // неаутентифицированные данные. Если они останутся в буфере,
+        // который возвращается в пул, то переживут проверку.
+        let (mut tx, mut rx) = session_pair(17);
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"super secret payload that must not survive", &mut batch).unwrap();
+        let mut wire = batch.ready()[0].clone();
+        let n = wire.len();
+        wire[n - 20] ^= 0xff; // портим шифротекст, тег не сойдётся
+        assert_eq!(rx.open(&mut wire).unwrap_err(), SealError::AuthFailed);
+        assert!(
+            rx.scratch.iter().all(|&b| b == 0),
+            "в scratch остались неаутентифицированные данные"
+        );
+    }
+
+    #[test]
+    fn batch_slots_reserve_room_for_padding() {
+        // take_slot резервирует по размеру входа, а пакет растёт до
+        // размера класса. Без запаса это перевыделение в горячем пути.
+        let mut batch = BatchBuffer::default();
+        let idx = batch.take_slot(TRANSPORT_HEADER_LEN + 100);
+        assert!(
+            batch.packets[idx].capacity() >= MAX_PACKET_SIZE,
+            "слот зарезервирован всего на {} байт, пакет вырастет до класса",
+            batch.packets[idx].capacity()
+        );
     }
 }

@@ -34,10 +34,17 @@ fn bench_encrypt(c: &mut Criterion) {
     let nonce = Nonce::from_bytes(&[0x22; NONCE_LEN]);
 
     let mut group = c.benchmark_group("aead/encrypt");
-    group.throughput(Throughput::Bytes((128 * PACKETS_PER_ITER) as u64));
 
     for size in SIZES {
         let plain = vec![0x5Au8; size];
+
+        // Пропускная способность обязана выставляться **внутри** цикла,
+        // для каждого размера своего. Раньше она задавалась один раз
+        // для всей группы с жёстко зашитыми 128 байтами, а `SIZES`
+        // перебирал шесть размеров. Итог: у пяти из шести строк отчёта
+        // «МБ/с» считался от неверного числа байт, и цифры для 64, 256,
+        // 512, 1280 и 1440 байт были просто неверными.
+        group.throughput(Throughput::Bytes((size * PACKETS_PER_ITER) as u64));
 
         group.bench_with_input(
             BenchmarkId::new("chacha20poly1305", size),

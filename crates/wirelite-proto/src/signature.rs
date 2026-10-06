@@ -79,13 +79,47 @@ fn material(session_seed: &[u8; 32], counter: u64, domain: &[u8]) -> [u8; 32] {
     blake2s(domain, &[session_seed.as_slice(), &counter.to_le_bytes()].concat())
 }
 
-/// Случайные байты без смещения к нулям.
+/// Случайный байт без смещения к нулям.
 ///
-/// Обычный остаток от деления смещает результат вниз: первый байт
-/// никогда не превысит 255, а при `% 16` значения будут только 0..15.
+/// Умножение на нечётное `167` — это биекция на `u8`: каждое значение
+/// получается ровно один раз, поэтому распределение не сдвинуто. Раньше
+/// здесь стоял комментарий про «остаток от деления», хотя от деления
+/// в коде не было вовсе.
 fn unbiased(random: &[u8; 32], index: usize) -> u8 {
     let b = random[index % 32];
     b.wrapping_mul(167).wrapping_add(83)
+}
+
+/// Отбирает индекс из `0..bound` из 4 байт материала, начиная с
+/// заданного смещения.
+///
+/// Отдельное окно материала на каждый выбор (смещение `start`), иначе
+/// DNS-домен и QTYPE брались бы из перекрывающихся байтов и зависели
+/// друг от друга.
+fn uniform_below(random: &[u8; 32], start: usize, bound: u32) -> u32 {
+    debug_assert!(bound > 0);
+    if bound == 1 {
+        return 0;
+    }
+    let mut acc = [0u8; 4];
+    for (i, slot) in acc.iter_mut().enumerate() {
+        *slot = random[(start + i) % 32];
+    }
+    let x = u32::from_le_bytes(acc);
+    let count = bound as u64;
+    let space = 1u64 << 32;
+    let limit = space - (space % count);
+    let mut v = (x as u64) % space;
+    if v < limit {
+        return (v % count) as u32;
+    }
+    // Отбрасывание: перемешиваем и пробуем снова. Второй круг
+    // проходит практически всегда, потому что count намного меньше 2^32.
+    v = (v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) % space;
+    if v < limit {
+        return (v % count) as u32;
+    }
+    0
 }
 
 /// Строит QUIC Initial.
@@ -119,6 +153,29 @@ fn build_quic(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
     }
 }
 
+/// Домены, из которых выбирается имя в фейковом DNS-запросе.
+///
+/// Имена взяты из разных зон и разной длины. Один домен на все сессии —
+/// это не маскировка, а отпечаток: DPI достаточно запомнить QNAME и
+/// больше не смотреть, что внутри. Настоящий DNS-запрос клиента ходит к
+/// разным именам, и именно эту разбросанность мы и воспроизводим.
+const DNS_DOMAINS: [&[&[u8]]; 8] = [
+    &[b"www", b"cloudflare", b"com"],
+    &[b"cdn", b"jsdelivr", b"net"],
+    &[b"fonts", b"gstatic", b"com"],
+    &[b"api", b"github", b"com"],
+    &[b"ocsp", b"digicert", b"com"],
+    &[b"www", b"wikipedia", b"org"],
+    &[b"telemetry", b"mozilla", b"org"],
+    &[b"clients", b"google", b"com"],
+];
+
+/// Типы запросов: A, AAAA и по реже CNAME.
+///
+/// Постоянный QTYPE тоже отпечаток: настоящий клиент спрашивает и AAAA,
+/// и CNAME, а не только A.
+const DNS_QTYPES: [u16; 4] = [1, 28, 5, 15];
+
 /// Строит DNS-запрос.
 ///
 /// Структура: ID, флаги `0x0100` (recursion desired), один вопрос,
@@ -150,7 +207,13 @@ fn build_dns(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
     // именно эту структуру, иначе проверка длины в резолвере ломается.
     if pkt.len() > 13 {
         pkt[12] = 0x00; // пустой корневой суффикс заканчивает имя
-        let labels: [&[u8]; 3] = [b"www", b"cloudflare", b"com"];
+
+        // Домен и тип запроса выбираются из материала сессии: оба
+        // постоянных значения были бы опознаваемы по одному QNAME или
+        // по одному QTYPE.
+        let labels: &[&[u8]] = DNS_DOMAINS[uniform_below(&r, 0, DNS_DOMAINS.len() as u32) as usize];
+        let qtype = DNS_QTYPES[uniform_below(&r, 4, DNS_QTYPES.len() as u32) as usize];
+
         let mut pos = 13usize;
         let mut ok = true;
         for label in labels {
@@ -174,10 +237,8 @@ fn build_dns(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
             // по два байта каждый, в сетевом порядке.
             if pos + 5 <= pkt.len() {
                 pkt[pos] = 0x00; // конец имени
-                pkt[pos + 1] = 0x00;
-                pkt[pos + 2] = 0x01; // QTYPE = A
-                pkt[pos + 3] = 0x00;
-                pkt[pos + 4] = 0x01; // QCLASS = IN
+                pkt[pos + 1..pos + 3].copy_from_slice(&qtype.to_be_bytes());
+                pkt[pos + 3..pos + 5].copy_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
                 // Остаток — случайные байты, чтобы длина пакета не
                 // выдавала структуру.
                 for (i, slot) in pkt.iter_mut().enumerate().skip(pos + 5) {
@@ -231,8 +292,15 @@ fn build_tls(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
         i += 32;
     }
     if i + 2 <= pkt.len() {
-        // Длина списка шифров
-        let cipher_len = (pkt.len() - i - 4).min(16);
+        // Длина списка шифров.
+        //
+        // `saturating_sub` обязателен: при `pkt.len() == i + 2` или
+        // `i + 3` выражение `pkt.len() - i - 4` уходило ниже нуля и
+        // вызывало underflow в debug-сборке. Такие длины достижимы:
+        // build() ограничивает длину снизу 60 байтами, а i после блока
+        // session id равен 75, то есть окно 77..78 байт попадает
+        // ровно в этот зазор.
+        let cipher_len = pkt.len().saturating_sub(i + 4).min(16);
         pkt[i] = ((cipher_len >> 8) & 0xff) as u8;
         pkt[i + 1] = (cipher_len & 0xff) as u8;
         i += 2;
@@ -273,39 +341,125 @@ mod tests {
         assert_eq!(p[7], 0x00, "ANCOUNT должен быть 0");
     }
 
+    /// Разбирает QNAME из фейкового пакета по правилам RFC 1035.
+    fn parse_qname(p: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if p.len() < 13 || p[12] != 0x00 {
+            return None;
+        }
+        let mut labels = Vec::new();
+        let mut pos = 13usize;
+        loop {
+            if pos >= p.len() {
+                return None;
+            }
+            let n = p[pos] as usize;
+            if n == 0 {
+                return Some(labels);
+            }
+            if n > 63 || pos + 1 + n > p.len() {
+                return None;
+            }
+            labels.push(p[pos + 1..pos + 1 + n].to_vec());
+            pos += 1 + n;
+        }
+    }
+
+    /// Смещение QTYPE в пакете, если имя разобралось и поля помещаются.
+    fn qtype_offset(p: &[u8], labels: &[Vec<u8>]) -> Option<usize> {
+        let mut pos = 13usize;
+        for l in labels {
+            pos += 1 + l.len();
+        }
+        pos += 1; // нулевой байт, закрывающий имя
+        if pos + 4 <= p.len() {
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn dns_qname_is_well_formed() {
         // Структура имени проверяется по правилам RFC 1035: каждая
-        // метка начинается с байта своей длины, заканчивается точкой,
-        // имя закрыто нулевым байтом.
-        let p = Signature::DnsQuery.build(64, &seed(2), 0);
-        assert_eq!(p[13], 3, "длина первой метки");
-        assert_eq!(&p[14..17], b"www");
-        assert_eq!(p[17], 10, "длина второй метки");
-        assert_eq!(&p[18..28], b"cloudflare");
-        assert_eq!(p[28], 3, "длина третьей метки");
-        assert_eq!(&p[29..32], b"com");
-        assert_eq!(p[32], 0x00, "конец имени");
-        assert_eq!(&p[33..35], &[0x00, 0x01], "QTYPE = A");
-        assert_eq!(&p[35..37], &[0x00, 0x01], "QCLASS = IN");
+        // метка начинается с байта своей длины, имя закрыто нулём.
+        // Конкретные метки больше не проверяем: домен выбирается из
+        // пула по seed, и жёсткая проверка одного имени означала бы
+        // возврат к постоянному QNAME, то есть к отпечатку.
+        for len in [64usize, 96] {
+            let p = Signature::DnsQuery.build(len, &seed(2), 0);
+            let labels = parse_qname(&p)
+                .unwrap_or_else(|| panic!("длина {len}: имя не разобралось по RFC 1035"));
+            assert_eq!(labels.len(), 3, "ожидались три метки, получили {labels:?}");
+            for l in &labels {
+                assert!(!l.is_empty() && l.len() <= 63, "метка {l:?}");
+                assert!(
+                    l.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'),
+                    "метка содержит не-доменные байты: {l:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn dns_qname_is_well_formed_minimal_packet() {
-        // Тот же разбор на пакете минимальной длины: смещения не
-        // должны «поехать», потому что QTYPE и QCLASS пишутся после
-        // проверки границ.
-        let p = Signature::DnsQuery.build(40, &seed(11), 0);
-        assert_eq!(p.len(), 40);
-        assert_eq!(p[13], 3);
-        assert_eq!(&p[14..17], b"www");
-        assert_eq!(p[17], 10);
-        assert_eq!(&p[18..28], b"cloudflare");
-        assert_eq!(p[28], 3);
-        assert_eq!(&p[29..32], b"com");
-        assert_eq!(p[32], 0x00, "конец имени");
-        assert_eq!(&p[33..35], &[0x00, 0x01], "QTYPE = A");
-        assert_eq!(&p[35..37], &[0x00, 0x01], "QCLASS = IN");
+        // Тот же разбор на пакете малой длины: смещения QTYPE и QCLASS
+        // не должны «поехать», потому что они пишутся после проверки границ.
+        for len in [40usize, 48, 56] {
+            let p = Signature::DnsQuery.build(len, &seed(11), 0);
+            let labels = parse_qname(&p)
+                .unwrap_or_else(|| panic!("длина {len}: имя не разобралось"));
+            assert_eq!(labels.len(), 3, "длина {len}: меток {labels:?}");
+        }
+    }
+
+    #[test]
+    fn dns_uses_varied_names_across_sessions() {
+        // Главное свойство: QNAME не должен быть одним и тем же у всех
+        // сессий. Раньше домен был константой `www.cloudflare.com`, и
+        // DPI достаточно было запомнить одно имя.
+        let mut names = std::collections::HashSet::new();
+        for n in 0..40u8 {
+            let p = Signature::DnsQuery.build(96, &seed(n), 0);
+            let labels = parse_qname(&p).expect("имя должно разбираться");
+            names.insert(
+                labels
+                    .iter()
+                    .map(|l| String::from_utf8_lossy(l).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
+        }
+        assert!(
+            names.len() > 1,
+            "QNAME одинаков у всех сессий: {:?}",
+            names.iter().next().unwrap()
+        );
+    }
+
+    #[test]
+    fn dns_uses_varied_qtypes() {
+        // QTYPE тоже не должен быть всегда A: настоящий клиент
+        // спрашивает и AAAA, и CNAME.
+        let mut types = std::collections::HashSet::new();
+        for n in 0..40u8 {
+            let p = Signature::DnsQuery.build(96, &seed(n), 0);
+            let labels = parse_qname(&p).expect("имя должно разбираться");
+            let pos = qtype_offset(&p, &labels).expect("QTYPE должен помещаться");
+            types.insert(u16::from_be_bytes([p[pos], p[pos + 1]]));
+            assert_eq!(&p[pos + 2..pos + 4], &[0x00, 0x01], "QCLASS = IN");
+        }
+        assert!(types.len() > 1, "QTYPE всегда один: {types:?}");
+    }
+
+    #[test]
+    fn tls_does_not_underflow_at_short_lengths() {
+        // Регрессия: при длине 77..78 байт `pkt.len() - i - 4` уходило
+        // ниже нуля. Такие длины достижимы, а underflow в debug-сборке
+        // означает панику. Проверяем весь диапазон, а не пару значений.
+        for len in 60usize..=120 {
+            let p = Signature::TlsClientHello.build(len, &seed(6), 0);
+            assert!(p.len() >= 60 && p.len() <= 1400, "длина {len} дала {}", p.len());
+        }
     }
 
     #[test]

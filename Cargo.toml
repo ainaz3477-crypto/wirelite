@@ -4,7 +4,6 @@ members = [
     "crates/wirelite-crypto",
     "crates/wirelite-proto",
     "crates/wirelite-config",
-    
     "crates/wirelite-session",
     "crates/wirelite-tun",
 ]
@@ -34,6 +33,11 @@ blake2 = { version = "0.10", default-features = false }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 getrandom = { version = "0.2", default-features = false }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+
+# Затирание секретов в памяти. Уже тянется транзитивно через
+# chacha20poly1305, объявляем явно: ключи и буферы с открытым текстом
+# обязаны обнуляться, а не «надеяться, что процесс скоро завершится».
+zeroize = { version = "1", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -26,15 +26,20 @@ pub struct ValueRange {
 pub enum RangeError {
     /// `upper` меньше `lower`.
     Inverted,
-    /// Диапазон слишком широк для `u32`.
-    TooWide,
+    /// Строка не разбирается как число или как `нижняя-верхняя`.
+    ///
+    /// Отдельный вариант не для красоты: раньше ошибка разбора тоже
+    /// возвращала `Inverted`, и по ней нельзя было понять, что не так.
+    /// `"100-200-300"` — это опечатка в формате, а не перевёрнутый
+    /// диапазон, и диагностика обязана это различать.
+    BadFormat,
 }
 
 impl std::fmt::Display for RangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RangeError::Inverted => write!(f, "range upper bound is below lower bound"),
-            RangeError::TooWide => write!(f, "range exceeds u32"),
+            RangeError::BadFormat => write!(f, "expected a number or 'lower-upper'"),
         }
     }
 }
@@ -47,18 +52,33 @@ impl ValueRange {
     /// Одиночное значение трактуется как диапазон из одного элемента:
     /// это полезно для совместимости с фиксированными значениями
     /// `H1=1`, `H2=2` и так далее.
+    ///
+    /// # Ошибки
+    ///
+    /// Любой ввод, который не является числом или `число-число`, даёт
+    /// [`RangeError::BadFormat`]. В частности отвергаются `"100-200-300"`,
+    /// `"-5"` и `"100-"`: молча разбирать их как `0` значит подставлять
+    /// значение вместо того, чтобы сказать, где опечатка.
     pub fn parse(s: &str) -> Result<Self, RangeError> {
         let s = s.trim();
+        if s.is_empty() {
+            return Err(RangeError::BadFormat);
+        }
         let (lower, upper) = match s.split_once('-') {
-            Some((l, u)) => (l.trim(), u.trim()),
+            Some((l, u)) => {
+                // Ровно одно тире: второе означает мусор в правой части.
+                if u.contains('-') {
+                    return Err(RangeError::BadFormat);
+                }
+                (l.trim(), u.trim())
+            }
             None => (s, s),
         };
-        let lower: u32 = lower
-            .parse()
-            .map_err(|_| RangeError::Inverted)?;
-        let upper: u32 = upper
-            .parse()
-            .map_err(|_| RangeError::Inverted)?;
+        if lower.is_empty() || upper.is_empty() {
+            return Err(RangeError::BadFormat);
+        }
+        let lower: u32 = lower.parse().map_err(|_| RangeError::BadFormat)?;
+        let upper: u32 = upper.parse().map_err(|_| RangeError::BadFormat)?;
         Self::new(lower, upper)
     }
 
@@ -94,6 +114,13 @@ impl ValueRange {
         u64::from(self.upper - self.lower) + 1
     }
 
+    /// Всегда `false`: диапазон из `u32` не может быть пустым.
+    ///
+    /// Метод существует ради контракта `len`/`is_empty`, который требует
+    /// clippy. Раньше рядом стоял вариант ошибки `TooWide`, который не
+    /// возвращался никогда: для `u32` слишком широкого диапазона не
+    /// существует, так что ошибка была недостижимой, а `is_empty()`
+    /// читалась как «возможно, когда-нибудь станет true».
     pub fn is_empty(&self) -> bool {
         false
     }
@@ -169,14 +196,24 @@ mod tests {
 
     #[test]
     fn parse_rejects_garbage() {
-        assert!(ValueRange::parse("abc").is_err());
-        assert!(ValueRange::parse("100-abc").is_err());
-        assert!(ValueRange::parse("").is_err());
+        assert_eq!(ValueRange::parse("abc").unwrap_err(), RangeError::BadFormat);
+        assert_eq!(ValueRange::parse("100-abc").unwrap_err(), RangeError::BadFormat);
+        assert_eq!(ValueRange::parse("").unwrap_err(), RangeError::BadFormat);
     }
 
     #[test]
-    fn parse_rejects_inverted() {
-        assert_eq!(ValueRange::parse("200-100"), Err(RangeError::Inverted));
+    fn parse_errors_distinguish_format_from_order() {
+        // Диагностика обязана отличать опечатку в формате от
+        // перевёрнутого диапазона: чинить их нужно по-разному.
+        for bad in ["100-200-300", "-5", "100-", "-", "1-2-3"] {
+            assert_eq!(
+                ValueRange::parse(bad).unwrap_err(),
+                RangeError::BadFormat,
+                "{bad:?} должен давать BadFormat, а не Inverted"
+            );
+        }
+        // Перевёрнутый диапазон — единственный случай Inverted.
+        assert_eq!(ValueRange::parse("200-100").unwrap_err(), RangeError::Inverted);
     }
 
     #[test]
