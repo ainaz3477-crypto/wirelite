@@ -697,6 +697,7 @@ dependencies = [
  "getrandom",
  "rand_core",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -707,12 +708,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wirelite-session"
+version = "0.1.0"
+dependencies = [
+ "wirelite-crypto",
+ "wirelite-proto",
+ "zeroize",
+]
+[[package]]
 name = "wirelite-tun"
 version = "0.1.0"
 dependencies = [
- "wirelite-config",
+ "libc",
+ "rand_core",
  "wirelite-crypto",
- "wirelite-proto",
+ "wirelite-session",
 ]
 
 [[package]]

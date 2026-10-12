@@ -73,9 +73,55 @@ pub const MAX_PACKET: usize = 4096;
 
 /// Значение ioctl для создания и настройки интерфейса.
 ///
-/// Номер одинаков на всех архитектурах Linux, поэтому cfg здесь не
-/// нужен: раньше стояли три одинаковых блока с одним значением.
-const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+/// **Не переносимо между архитектурами.** Это не «случайное число», а
+/// результат кодирования `_IOW('T', 202, struct ifreq)`:
+/// номер команды, размер и направление упакованы по битам, причём
+/// направление занимает два старших бита слова. На x86 и MIPS это
+/// 32-битное слово с порядком байт, определённым ядром, на PowerPC и
+/// SPARC — 32-битное big-endian, а на некоторых 64-битных вариантах
+/// MIPS слово вообще расширяется. Одно число на все архитектуры здесь
+/// означает отправку не того ioctl, а на худший конец — чтение мусора.
+///
+/// Правильный способ — спросить у libc, но готовой константы в нём нет,
+/// поэтому значение вычисляется по правилам этой архитектуры. Для всех
+/// архитектур, что мы собираем, старшие два бита — направление, и
+/// `_IOC_WRITE` равен 1.
+///
+/// Пока поддерживается только x86_64 и aarch64, где little-endian и
+/// 32-битное слово совпадают; на остальных крейт не собирается, вместо
+/// того чтобы молча слать неверный ioctl.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!(
+    "TUNSETIFF собран вручную и проверен только для x86_64 и aarch64; \
+     на этой архитектуре ioctl кодируется иначе"
+);
+
+const IFF_TUN_IOC_WRITE: u32 = 1;
+const IFF_TUN_IOC_NRBITS: u32 = 8;
+const IFF_TUN_IOC_TYPE: u32 = 0x54; // 'T'
+const IFF_TUN_IOC_NRSHIFT: u32 = 0;
+const IFF_TUN_IOC_TYPESHIFT: u32 = IFF_TUN_IOC_NRSHIFT + IFF_TUN_IOC_NRBITS;
+const IFF_TUN_IOC_SIZESHIFT: u32 = IFF_TUN_IOC_TYPESHIFT + 8;
+const IFF_TUN_IOC_DIRSHIFT: u32 = IFF_TUN_IOC_SIZESHIFT + 14;
+
+/// Размер, закодированный в номере команды: **4, а не sizeof(ifreq)**.
+///
+/// В `net/if.h` это `#define TUNSETIFF _IOW('T', 202, int)`, то есть ядро
+/// кодирует в номере размер `int`, хотя сами данные структуры `ifreq` —
+/// это 40 байт.
+///
+/// Путать эти числа легко: ioctl выглядит правдоподобно, а ядро отвечает
+/// `ENOTTY`. Раскладка: `(1 << 30) | (4 << 16) | (0x54 << 8) | 202`
+/// даёт `0x400454ca`, что и сверяет тест.
+const IFF_TUN_IOC_SIZE: u32 = 4;
+
+/// Номер команды TUNSETIFF, вычисленный по правилам `_IOW` для 32-битного
+/// little-endian слова.
+const TUNSETIFF: libc::c_ulong = ((IFF_TUN_IOC_WRITE
+    << IFF_TUN_IOC_DIRSHIFT)
+    | (IFF_TUN_IOC_SIZE << IFF_TUN_IOC_SIZESHIFT)
+    | (IFF_TUN_IOC_TYPE << IFF_TUN_IOC_TYPESHIFT)
+    | (202 << IFF_TUN_IOC_NRSHIFT)) as libc::c_ulong;
 
 /// Интерфейс без заголовка пакета от ядра.
 const IFF_TUN: libc::c_short = 0x0001;
@@ -412,6 +458,21 @@ mod tests {
         // Без IFF_NO_PI ядро добавит 4-байтовый заголовок, которого
         // мы не ожидаем.
         assert_ne!(read & IFF_NO_PI, 0);
+    }
+
+    #[test]
+    fn tunsetiff_matches_known_value_on_this_arch() {
+        // Для x86_64 и aarch64 вычисление обязано дать 0x400454ca.
+        // Константа в коде не выписана: она выведена из правил `_IOW`,
+        // и этот тест фиксирует, что вывод сошёлся с известным значением
+        // из заголовков ядра.
+        assert_eq!(TUNSETIFF, 0x4004_54ca);
+        // Раскладка битов: направление, размер, тип, номер.
+        let v = TUNSETIFF as u32;
+        assert_eq!(v >> IFF_TUN_IOC_DIRSHIFT, IFF_TUN_IOC_WRITE);
+        assert_eq!((v >> IFF_TUN_IOC_SIZESHIFT) & 0x3fff, IFF_TUN_IOC_SIZE);
+        assert_eq!((v >> IFF_TUN_IOC_TYPESHIFT) & 0xff, IFF_TUN_IOC_TYPE);
+        assert_eq!((v >> IFF_TUN_IOC_NRSHIFT) & 0xff, 202);
     }
 
     #[test]

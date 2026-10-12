@@ -179,12 +179,33 @@ impl JunkPattern {
             let b = blake2s(b"wirelite-junk-size-v1", &size_seed);
             sizes[i] = 12 + uniform_below(b, 244) as u16;
 
-            // Заголовок: случайные байты, но длиной `sizes[i]`
-            // минус длина хвоста.
+            // Заголовок: случайные байты на всю длину заголовка.
+            //
+            // Раньше здесь был `material[j % material.len()]` с
+            // `material.len() == 32`, то есть 64-байтовый заголовок
+            // собирался из двух ОДИНАКОВЫХ копий 32-байтного хэша, и тело
+            // пакета повторяло этот 32-байтовый блок. Периодичность
+            // видна тривиально: достаточно посчитать автокорреляцию на
+            // смещении 32.
+            //
+            // Теперь материала генерируется ровно столько, сколько нужно,
+            // и каждый блок хэша используется один раз.
             let header_seed = [session_seed.as_slice(), &[i as u8], b"\xff"].concat();
-            let material = blake2s(b"wirelite-junk-header-v1", &header_seed);
-            for (j, slot) in headers[i].iter_mut().enumerate() {
-                *slot = material[j % material.len()];
+            // Число БЛОКОВ, а не число байт: блок хэша — 32 байта, и на
+            // 64 байта заголовка их два. Перебор `0..MAX_HEADER` на третьем
+            // блоке дал бы `MAX_HEADER - chunk * 32` ниже нуля, то есть
+            // underflow в debug-сборке.
+            let blocks = Self::MAX_HEADER.div_ceil(32);
+            for chunk in 0..blocks {
+                let block = blake2s(
+                    b"wirelite-junk-header-v1",
+                    &[header_seed.as_slice(), &[chunk as u8]].concat(),
+                );
+                let start = chunk * 32;
+                // Последний блок короче 32 байт, если длина заголовка
+                // не кратна размеру хэша.
+                let take = (Self::MAX_HEADER - start).min(32);
+                headers[i][start..start + take].copy_from_slice(&block[..take]);
             }
         }
 
@@ -207,8 +228,8 @@ impl JunkPattern {
             let size = self.sizes[i] as usize;
             let mut pkt = Vec::with_capacity(size);
 
-            // Случайное тело. Материал циклически повторяется, если
-            // размер пакета больше заголовка из `MAX_HEADER` байт.
+            // Случайное тело. Материал используется по кругу, только если размер
+            // пакета больше заголовка из `MAX_HEADER` байт.
             let material = &self.headers[i];
             for n in 0..size.saturating_sub(TRAILER_LEN) {
                 pkt.push(material[n % material.len()]);
@@ -458,6 +479,50 @@ mod tests {
         let s = blake2s(b"seed", b"fixed");
         assert_eq!(trailer_from(&s), trailer_from(&s));
     }
+    #[test]
+    fn junk_header_has_no_short_period() {
+        // Регрессия: заголовок собирался как `material[j % 32]` из
+        // 32-байтного хэша, то есть 64 байта из двух одинаковых копий.
+        // Тело пакета повторяло 32-байтовый блок, и это определялось
+        // автокорреляцией на смещении 32.
+        for n in 0..16u32 {
+            let s = blake2s(b"seed", &n.to_le_bytes());
+            let p = JunkPattern::from_session_seed(&s);
+            for (i, h) in p.headers.iter().enumerate() {
+                // Смещение 32: при старой сборке h[0..32] == h[32..64]
+                // байт в байт.
+                assert_ne!(
+                    &h[..32],
+                    &h[32..64],
+                    "заголовок {i} при seed {n}: первые и вторые 32 байта совпали"
+                );
+                // Смещение 16 — не требовалось, но и не должно быть.
+                assert_ne!(&h[..16], &h[16..32]);
+            }
+        }
+    }
+
+    #[test]
+    fn junk_packet_body_has_no_period_32() {
+        // То же на реальном пакете: если пакет длиннее 32 байт, его тело
+        // не должно повторяться с шагом 32.
+        for n in 0..64u32 {
+            let s = blake2s(b"seed", &n.to_le_bytes());
+            let p = JunkPattern::from_session_seed(&s);
+            for pkt in p.packets() {
+                let body = pkt.len().saturating_sub(TRAILER_LEN);
+                if body > 64 {
+                    let head = &pkt[..body];
+                    assert_ne!(
+                        &head[..32],
+                        &head[32..64],
+                        "seed {n}: тело повторяется с шагом 32"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn junk_differs_between_sessions() {
         // Ключевая защита от обучения DPI: рисунок обязан отличаться.

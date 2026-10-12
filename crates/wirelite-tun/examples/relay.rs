@@ -60,8 +60,17 @@ use wirelite_tun::{TunDevice, TunError, MAX_PACKET};
 /// пакет развалится на фрагменты.
 const TUNNEL_MTU: u16 = 1420;
 
-/// Сколько ждать данных в TUN перед повторной проверкой флагов остановки.
-const TUN_POLL: Duration = Duration::from_millis(100);
+/// Сколько ждать данные в TUN перед повторной проверкой флагов остановки.
+///
+/// Это КОМПРОМИСС, а не решение. Настоящее чтение должно блокироваться в ядре
+/// через poll/epoll по 	un.raw_fd(), но тогда остановка релея потребует
+/// события в отдельном сокете либо сигнала: пока этого нет, поток спит.
+///
+/// Цена компромисса измерима: пакет, пришедший в момент простоя, ждёт до
+/// TUN_POLL. Прежние 100 мс выбраны как «дёшево по CPU», а не как «быстро
+/// по задержке», и на практике второй критерий важнее: в простое находится
+/// релей почти всегда.
+const TUN_POLL: Duration = Duration::from_millis(20);
 /// Сколько ждать UDP-датаграммы.
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// Сколько ждать места в сокете на отправку.
@@ -182,6 +191,13 @@ struct Counters {
     encrypted: AtomicU64,
     decrypted: AtomicU64,
     rejected: AtomicU64,
+    /// Короткие или иначе негодные датаграммы, отброшенные без попытки
+    /// расшифровки. Отдельно от `rejected`, потому что это не подделка,
+    /// а просто чужой мусор из интернета: по этой величине видно, как
+    /// много сканирования прилетает на порт.
+    junk: AtomicU64,
+    /// Датаграммы длиной ровно в буфер: признак молчаливого усечения.
+    truncated: AtomicU64,
     bytes: AtomicU64,
 }
 
@@ -193,6 +209,7 @@ fn pump_out(
     session: &mut Session,
     stop: &AtomicBool,
     counters: &Counters,
+    verbose: bool,
 ) -> Result<(), String> {
     let mut batch = BatchBuffer::default();
     let mut plain = vec![0u8; MAX_PACKET];
@@ -213,7 +230,9 @@ fn pump_out(
         // Молча обрезать нельзя — потеряется хвост пакета.
         if n > TUNNEL_MTU as usize {
             counters.rejected.fetch_add(1, Ordering::Relaxed);
-            eprintln!("[out] пакет {n} байт больше MTU {TUNNEL_MTU}, отброшен");
+            if verbose {
+                eprintln!("[out] пакет {n} байт больше MTU {TUNNEL_MTU}, отброшен");
+            }
             continue;
         }
 
@@ -229,12 +248,12 @@ fn pump_out(
 
         match socket.send_to(&on_wire, peer) {
             Ok(_) => {
-                let c = counters.encrypted.fetch_add(1, Ordering::Relaxed) + 1;
+                counters.encrypted.fetch_add(1, Ordering::Relaxed);
                 counters.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                if c <= 3 || c % 100 == 0 {
+                if verbose {
                     let wire = on_wire.len();
                     println!(
-                        "[out] {n} байт -> {wire} байт на проводе -> {peer} (всего {c})"
+                        "[out] {n} байт -> {wire} байт на проводе -> {peer}"
                     );
                 }
             }
@@ -251,6 +270,7 @@ fn pump_in(
     session: &mut Session,
     stop: &AtomicBool,
     counters: &Counters,
+    verbose: bool,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; MAX_PACKET];
     while !stop.load(Ordering::Relaxed) {
@@ -278,17 +298,19 @@ fn pump_in(
             Err(e) => return Err(format!("UDP recv: {e}")),
         };
 
-        // Диагностика: датаграмма длиннее буфера обрезается ядром
-        // МОЛЧА — `recv_from` вернёт длину буфера, а не датаграммы, и
-        // пакет уйдёт дальше битым. Поэтому печатаем и размер
-        // датаграммы, и начало её байтов: если длина упирается в
-        // размер буфера, это обрезание, а не подделка.
-        let head: Vec<String> = buf[..n.min(8)].iter().map(|b| format!("{b:02x}")).collect();
-        println!(
-            "[in] RAW n={n} (буфер {cap}), первые байты {} от {from}",
-            head.join(" "),
-            cap = MAX_PACKET
-        );
+        // Датаграмма длиннее буфера обрезается ядром МОЛЧА: `recv_from`
+        // вернёт длину буфера, и битый пакет уйдёт дальше. Длина, равная
+        // размеру буфера, — признак обрезания.
+        //
+        // Печатать каждый пакет здесь нельзя: это горячий путь, и
+        // форматирование строки плюс запись в stdout на каждом пакете
+        // делают бессмысленным любой замер задержки и расхода CPU.
+        if n >= MAX_PACKET {
+            counters.truncated.fetch_add(1, Ordering::Relaxed);
+            if verbose {
+                eprintln!("[in] датаграмма не меньше буфера ({n} байт) — возможно усечение");
+            }
+        }
 
         // Отсекаем хвост буфера: иначе AEAD увидит мусор от прошлого
         // пакета и проверка тега провалится на хорошем пакете.
@@ -307,26 +329,43 @@ fn pump_in(
 
         let opened = match session.open(&mut buf) {
             Ok((counter, payload)) => {
-                let c = counters.decrypted.fetch_add(1, Ordering::Relaxed) + 1;
-                println!(
-                    "[in] OK {n} байт от {from}: счётчик {counter}, в TUN {} байт, всего {c}",
-                    payload.len()
-                );
+                counters.decrypted.fetch_add(1, Ordering::Relaxed);
+                // Лог по пакету только при --verbose: в обычном режиме
+                // форматирование строки и запись в stdout на каждом пакете
+                // делают любой замер задержки бессмысленным.
+                if verbose {
+                    println!(
+                        "[in] OK {n} байт от {from}: счётчик {counter}, в TUN {} байт",
+                        payload.len()
+                    );
+                }
                 payload
             }
             Err(SealError::AuthFailed) => {
                 // Подделка, повтор или чужой ключ. Отбрасываем молча:
                 // отвечать на неверный пакет значит подтвердить, что
                 // ключ найден.
-                let c = counters.rejected.fetch_add(1, Ordering::Relaxed) + 1;
-                println!(
-                    "[in] REJECT {n} байт от {from}: счётчик {wire_counter:?}, \
-                     принят до {max}, всего REJECT {c}",
-                    max = session.recv_max(),
-                );
+                counters.rejected.fetch_add(1, Ordering::Relaxed);
+                if verbose {
+                    println!(
+                        "[in] REJECT {n} байт от {from}: счётчик {wire_counter:?}, принят до {}",
+                        session.recv_max()
+                    );
+                }
                 continue;
             }
-            Err(e) => return Err(format!("open: {e}")),
+            Err(SealError::TooShort) => {
+                // Порт UDP открыт в интернет, поэтому в него прилетает чужой
+                // мусор: пятибайтовая датаграмма, пакет от сканера, обрывок
+                // чужого протокола. Это НЕ ошибка релея.
+                //
+                // Раньше здесь стоял `return Err`, а `Err` в любом потоке
+                // останавливал оба, то есть пятибайтовая посылка из интернета
+                // роняла туннель. Отбрасываем молча, как подделку: отвечать на
+                // мусор нельзя, а счётчик и так покажет масштаб.
+                counters.junk.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
         };
 
         // Пейлоад может содержать паддинг: реальная длина пакета
@@ -352,6 +391,8 @@ struct Config {
     salt_a: [u8; 8],
     salt_b: [u8; 8],
     aead: wirelite_crypto::aead::AeadKind,
+    /// Печатать каждый пакет. По умолчанию выключено.
+    verbose: bool,
 }
 
 fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
@@ -363,6 +404,7 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
         salt_a,
         salt_b,
         aead,
+        verbose,
     } = cfg;
     let keys = Keys::derive(psk, side, salt_a, salt_b);
 
@@ -380,14 +422,15 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
     // Две сессии, а не одна: у каждой направления свой счётчик отправки
     // и своё replay-окно. Одна общая сессия потребовала бы блокировки
     // на каждом пакете — то есть на каждом байте трафика.
-    let seed = {
-        // session_seed нужен маскировке: по нему строится JunkPattern.
-        // На этом этапе маскировка ещё не попадает на провод, поэтому
-        // берём хеш ключа — лишь бы значения различались.
-        let mut s = [0u8; 32];
-        s.copy_from_slice(&keys.send[..32]);
-        s
-    };
+    // session_seed строит всю маскировку сессии: JunkPattern, хвост,
+    // профиль заголовка, таймеры.
+    //
+    // Seed обязан быть СЛУЧАЙНЫМ, а не производным от ключа. Ключ
+    // детерминированно выведен из PSK, поэтому seed из ключа давал один
+    // и тот же рисунок мусора у всех сессий с одинаковым секретом — то
+    // ровно та уязвимость, в которой мы обвиняем AmneziaWG за
+    // долговременные ключи конфигурации.
+    let seed = random_seed();
     // Ключи в `with_aead(sending, receiving, salt, ...)` — это ключи
     // СВОИХ направлений, а не «свой и соседский». Поэтому:
     //
@@ -437,7 +480,7 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
         Arc::clone(&counters),
     );
     let out_handle = std::thread::spawn(move || {
-        let r = pump_out(&t1, &s1, peer, &mut tx, &stop1, &c1);
+        let r = pump_out(&t1, &s1, peer, &mut tx, &stop1, &c1, verbose);
         stop1.store(true, Ordering::Relaxed);
         r
     });
@@ -449,7 +492,7 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
         Arc::clone(&counters),
     );
     let in_handle = std::thread::spawn(move || {
-        let r = pump_in(&t2, &s2, &mut rx, &stop2, &c2);
+        let r = pump_in(&t2, &s2, &mut rx, &stop2, &c2, verbose);
         stop2.store(true, Ordering::Relaxed);
         r
     });
@@ -464,12 +507,19 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
     }
 
     stop.store(true, Ordering::Relaxed);
+    // Итог печатается всегда: это единственный вывод в обычном режиме,
+    // и по нему видно и мусор из интернета, и усечения.
     println!(
         "[relay] итог: зашифровано {}, расшифровано {}, отброшено {}, байт {}",
         counters.encrypted.load(Ordering::Relaxed),
         counters.decrypted.load(Ordering::Relaxed),
         counters.rejected.load(Ordering::Relaxed),
         counters.bytes.load(Ordering::Relaxed)
+    );
+    println!(
+        "[relay] мусор из интернета: {}, возможных усечений: {}",
+        counters.junk.load(Ordering::Relaxed),
+        counters.truncated.load(Ordering::Relaxed)
     );
 
     match failure {
@@ -488,6 +538,7 @@ fn main() {
         eprintln!();
         eprintln!("флаги:");
         eprintln!("  --pad               включить padding по size-классам");
+        eprintln!("  --verbose           печатать каждый пакет (мешает замерам)");
         eprintln!("  --aead chacha|gcm   примитив (по умолчанию по железу)");
         eprintln!("  --salt-a <hex16>    соль для nonce стороны a");
         eprintln!("  --salt-b <hex16>    соль для nonce стороны b");
@@ -538,6 +589,7 @@ fn main() {
         }
     };
     let padding = args.iter().any(|a| a == "--pad");
+    let verbose = args.iter().any(|a| a == "--verbose");
 
     // AEAD по умолчанию выбирается по железу каждой стороны. На
     // гетерогенных пирах (ARM без AES ↔ x86 с AES) стороны выберут
@@ -584,6 +636,7 @@ fn main() {
             salt_a,
             salt_b,
             aead,
+            verbose,
         },
     ) {
         Ok(()) => println!("[relay] остановлен"),
@@ -618,4 +671,17 @@ fn parse_salt(s: &str) -> Result<[u8; 8], String> {
 /// Печатает байты как hex.
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Случайный seed сессии для маскировки.
+///
+/// Случайный, а не производный от ключа: иначе у всех сессий с одним
+/// секретом рисунок мусора, хвост и таймеры совпадают, и DPI, увидевший
+/// одну сессию, узнаёт все следующие. Это в точности то, в чём мы
+/// обвиняем AmneziaWG за per-session конфигурацию.
+fn random_seed() -> [u8; 32] {
+    use rand_core::RngCore;
+    let mut s = [0u8; 32];
+    wirelite_crypto::OsRng.fill_bytes(&mut s);
+    s
 }

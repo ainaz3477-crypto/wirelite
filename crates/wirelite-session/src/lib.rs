@@ -287,6 +287,12 @@ pub struct Session {
     /// проверку тега, то есть данные, полученные под чужим ключом;
     /// оставлять их в куче до следующего выделения незачем.
     scratch: Vec<u8>,
+    /// Буфер под паддинг, переиспользуется между пакетами.
+    ///
+    /// Отдельный от `scratch`: `scratch` занят шифротекстом в момент
+    /// вызова `seal_packet`, и переиспользовать его для паддинга значило
+    /// бы затереть то, что шифруется прямо сейчас.
+    pad_buf: Vec<u8>,
     camo: Camouflage,
 }
 
@@ -340,6 +346,7 @@ impl Session {
             recv_started: false,
             send_counter: 0,
             scratch: Vec::with_capacity(max_size as usize + TAG_LEN),
+            pad_buf: Vec::with_capacity(MAX_AEAD_PAYLOAD.max(max_size as usize)),
             camo: Camouflage::new(&session_seed, padding, max_size),
         }
     }
@@ -385,7 +392,16 @@ impl Session {
             None => payload.len(),
         };
 
-        let padded = pad_to(payload, payload_len);
+        // Паддинг пишем в переиспользуемый буфер сессии, а не в новый Vec:
+        // иначе на каждом пакете была бы аллокация, что прямо противоречит
+        // заявленному отсутствию аллокаций в горячем пути.
+        //
+        // Ёмкость `pad_buf` — `MAX_AEAD_PAYLOAD`, а не `max_size`: при
+        // выключенном паддинге `payload_len` равен длине payload и может
+        // превышать `max_size`. Буфер меньшего размера дал бы либо
+        // срабатывание debug_assert, либо тихую аллокацию в release.
+        pad_to(payload, payload_len, &mut self.pad_buf);
+        let padded: &[u8] = &self.pad_buf;
         let slot = &mut batch.packets[idx];
         // Диспетчеризация без dyn: ветка выбирается раз на пакет,
         // а не раз на байт. Цена — один match, а не виртуальный вызов.
@@ -396,7 +412,7 @@ impl Session {
                     &ChaCha20Poly1305::new(&self.sending),
                     self.salt,
                     counter,
-                    &padded,
+                    padded,
                     slot,
                     &mut self.scratch,
                 )?;
@@ -407,7 +423,7 @@ impl Session {
                     &Aes256Gcm::new(&self.sending),
                     self.salt,
                     counter,
-                    &padded,
+                    padded,
                     slot,
                     &mut self.scratch,
                 )?;
@@ -429,21 +445,16 @@ impl Session {
     fn check_replay(&mut self, counter: u32) -> bool {
         const WINDOW: u64 = 64;
 
-        // Первый пакет сессии обязан иметь счётчик 0.
+        // Первый пакет сессии: окна ещё нет, любой счётчик подходит.
         //
-        // Раньше здесь принимался ЛЮБОЙ счётчик, и это был DoS: атакующий
-        // первым присылает пакет с `counter = u32::MAX`, он принимается,
-        // становится `recv_max`, и все настоящие пакеты (0, 1, 2, ...)
-        // оказываются за пределами окна в 64 — то есть отбрасываются
-        // до конца сессии. Сессия не поднимается вообще.
-        //
-        // Требование «первый счётчик равен 0» не сужает протокол:
-        // отправитель всегда стартует с 0 (см. `send_counter`), а
-        // согласование счётчиков — задача handshake (этап 4).
+        // Раньше стояло «принять только счётчик 0», якобы против DoS: якобы
+        // атакующий шлёт первым u32::MAX и настоящие пакеты выпадают из окна.
+        // Защиты от этого нет никакой: счётчик входит в nonce, поэтому пакет с
+        // чужим счётчиком не проходит проверку тега и до этой строки не
+        // доходит — AEAD проверяется раньше. Вред был реальный: потеря одного
+        // первого пакета (UDP доставку не гарантирует) навсегда убивала
+        // сессию, потому что все следующие счётчики больше нуля.
         if !self.recv_started {
-            if counter != 0 {
-                return false;
-            }
             self.recv_started = true;
             self.recv_max = counter;
             self.recv_window = 1;
@@ -540,14 +551,24 @@ impl Session {
     }
 }
 
-fn pad_to(payload: &[u8], len: usize) -> Vec<u8> {
-    if payload.len() == len {
-        return payload.to_vec();
-    }
-    let mut v = Vec::with_capacity(len);
-    v.extend_from_slice(payload);
-    v.resize(len, 0);
-    v
+/// Добивает payload нулями до `len`, переиспользуя буфер `out`.
+///
+/// Раньше здесь возвращался новый `Vec` на каждый пакет, что прямо
+/// противоречило собственному комментарию модуля «нет аллокаций в горячем
+/// пути»: на слабом сервере, ради которого всё затевалось, аллокация и
+/// копирование на каждом пакете дороже самой шифрации.
+///
+/// Вызывающий обязан передать буфер, который больше `len`: длина
+/// `Vec::resize` может выйти за текущую ёмкость и вызвать перевыделение.
+fn pad_to(payload: &[u8], len: usize, out: &mut Vec<u8>) {
+    debug_assert!(
+        out.capacity() >= len,
+        "буфер меньше целевого размера: {} < {len}",
+        out.capacity()
+    );
+    out.clear();
+    out.extend_from_slice(payload);
+    out.resize(len, 0);
 }
 
 #[cfg(test)]
@@ -634,15 +655,9 @@ mod tests {
             tx.seal_into(format!("packet {i}").as_bytes(), &mut batch).unwrap();
             packets.push(batch.ready()[0].clone());
         }
-        // Первым обязан прийти счётчик 0: сессия не поднимается с
-        // произвольного счётчика, иначе её можно не поднять вообще
-        // (см. `first_packet_must_have_counter_zero`).
-        let mut p0 = packets[0].clone();
-        assert!(rx.open(&mut p0).is_ok(), "packet 0 should be accepted first");
-
-        // Дальше порядок может быть произвольным в пределах окна —
-        // так и работает переупорядочивание в сети.
-        for i in (1..5).rev() {
+        // Порядок произвольный: сессия поднимается с первого принятого
+        // счётчика, дальше окно переживает переупорядочивание в сети.
+        for i in (0..5).rev() {
             let mut p = packets[i].clone();
             assert!(rx.open(&mut p).is_ok(), "packet {i} should be accepted");
         }
@@ -795,34 +810,45 @@ mod tests {
     }
 
     #[test]
-    fn first_packet_must_have_counter_zero() {
-        // DoS: атакующий первым присылает counter = u32::MAX, он
-        // принимается как recv_max, и все настоящие пакеты (0, 1, 2)
-        // оказываются за окном в 64 — сессия не поднимается никогда.
+    fn forged_counter_is_rejected_by_the_tag() {
+        // Раньше здесь стояло правило «первый счётчик обязан быть 0»,
+        // якобы против DoS: якобы атакующий первым шлёт u32::MAX и
+        // настоящие пакеты выпадают из окна.
+        //
+        // Защиты от этого нет: счётчик входит в nonce, поэтому правка
+        // счётчика ломает тег и пакет отвергается ДО проверки окна.
+        // А вот вред был реальный: потеря одного первого пакета (UDP
+        // доставку не гарантирует) навсегда убивала сессию.
+        //
+        // Здесь проверяем настоящую причину отказа: тег.
         let (mut tx, mut rx) = session_pair(15);
         let mut batch = BatchBuffer::default();
         tx.seal_into(b"first", &mut batch).unwrap();
         let wire = batch.ready()[0].clone();
 
-        // Счётчик в заголовке открыт, поэтому подделать его можно, но
-        // тег от этого перестанет сходиться — пакет отвергнут в любом
-        // случае. Здесь проверяем именно порядок: после отказа
-        // настоящий первый пакет обязан пройти.
         let mut forged = wire.clone();
         forged[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(rx.open(&mut forged).unwrap_err(), SealError::AuthFailed);
+        assert_eq!(
+            rx.open(&mut forged).unwrap_err(),
+            SealError::AuthFailed,
+            "пакет с подменённым счётчиком обязан отвергнуться тегом"
+        );
 
+        // Подделка не должна была сдвинуть окно: настоящий первый пакет
+        // проходит следом.
         let mut good = wire.clone();
         assert!(
             rx.open(&mut good).is_ok(),
-            "настоящий первый пакет обязан пройти после отказа подделки"
+            "настоящий пакет обязан пройти после отказа подделки"
         );
+        assert_eq!(rx.recv_max(), 0, "окно не должно было сдвинуться на подделке");
     }
 
     #[test]
-    fn non_zero_first_counter_is_rejected() {
-        // Даже подлинный пакет со счётчиком 2 не должен открывать
-        // сессию: отправитель всегда стартует с нуля.
+    fn session_starts_with_any_counter_from_the_peer() {
+        // Первая принятая датаграмма задаёт начало отсчёта. Раньше здесь
+        // требовался строго нулевой счётчик, из-за чего потеря первого
+        // пакета убивала сессию навсегда: UDP не гарантирует доставку.
         let (mut tx, mut rx) = session_pair(16);
         let mut batch = BatchBuffer::default();
         tx.seal_into(b"a", &mut batch).unwrap();
@@ -831,11 +857,21 @@ mod tests {
         let third = batch.ready()[2].clone();
         assert_eq!(u32::from_le_bytes([third[0], third[1], third[2], third[3]]), 2);
 
+        // Первым приходит пакет со счётчиком 2 — он и задаёт recv_max.
         let mut p = third.clone();
+        assert!(
+            rx.open(&mut p).is_ok(),
+            "сессия обязана подняться с первого принятого счётчика"
+        );
+        assert_eq!(rx.recv_max(), 2);
+
+        // Ранее принятые счётчики 0 и 1 теперь вне окна — так и должно
+        // быть, реплей отбрасывается.
+        let mut early = batch.ready()[0].clone();
         assert_eq!(
-            rx.open(&mut p).unwrap_err(),
+            rx.open(&mut early).unwrap_err(),
             SealError::AuthFailed,
-            "первый пакет со счётчиком 2 обязан быть отвергнут"
+            "пакет позади recv_max обязан отвергаться"
         );
     }
 
