@@ -123,11 +123,14 @@ pub trait KeyInit: Sized {
 /// Обе операции работают **in-place** над буфером. Для нашего датапайса
 /// это важно: копирование каждого пакета — это лишние байты на слабом
 /// процессоре, а не «оптимизация, которую сделают потом».
+///
+/// `aad` — associated data: байты, которые покрываются тегом, но не
+/// шифруются. В WireLite это индекс сессии из открытого заголовка.
 pub trait Aead: KeyInit + Sized {
     /// Шифрует `buf` на месте, дописывая тег в конец.
     ///
     /// Результат: `buf.len() += TAG_LEN`.
-    fn encrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>);
+    fn encrypt_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut Vec<u8>);
 
     /// Расшифровывает `buf` на месте, убирая тег.
     ///
@@ -136,7 +139,12 @@ pub trait Aead: KeyInit + Sized {
     ///
     /// При `Err` содержимое буфера **не определено** — нельзя ни
     /// использовать, ни сравнивать. Так требует symcrypt-подход.
-    fn decrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>) -> Result<(), AeadError>;
+    fn decrypt_in_place(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<(), AeadError>;
 }
 
 /// ChaCha20-Poly1305 (RFC 8439) — базовый выбор, как в WireGuard.
@@ -158,16 +166,21 @@ impl KeyInit for ChaCha20Poly1305 {
 }
 
 impl Aead for ChaCha20Poly1305 {
-    fn encrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>) {
+    fn encrypt_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut Vec<u8>) {
         use chacha20poly1305::aead::AeadInPlace as _;
         let tag = self
             .0
-            .encrypt_in_place_detached(nonce.as_bytes().into(), &[], buf)
+            .encrypt_in_place_detached(nonce.as_bytes().into(), aad, buf)
             .expect("in-place encrypt cannot fail on a valid buffer");
         buf.extend_from_slice(&tag);
     }
 
-    fn decrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>) -> Result<(), AeadError> {
+    fn decrypt_in_place(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<(), AeadError> {
         use chacha20poly1305::aead::AeadInPlace as _;
         if buf.len() < TAG_LEN {
             return Err(AeadError::AuthFailed);
@@ -179,7 +192,12 @@ impl Aead for ChaCha20Poly1305 {
         tag.copy_from_slice(&buf[split..]);
         let tag = chacha20poly1305::Tag::from(tag);
         self.0
-            .decrypt_in_place_detached(nonce.as_bytes().into(), &[], &mut buf[..split], &tag)
+            .decrypt_in_place_detached(
+                nonce.as_bytes().into(),
+                aad,
+                &mut buf[..split],
+                &tag,
+            )
             .map_err(|_| AeadError::AuthFailed)?;
         // `*_detached` не трогает хвост буфера: тег остаётся в нём.
         // Отрезаем, иначе вызывающий получит мусор после пейлоада.
@@ -206,16 +224,21 @@ impl KeyInit for Aes256Gcm {
 }
 
 impl Aead for Aes256Gcm {
-    fn encrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>) {
+    fn encrypt_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut Vec<u8>) {
         use aes_gcm::aead::AeadInPlace as _;
         let tag = self
             .0
-            .encrypt_in_place_detached(nonce.as_bytes().into(), &[], buf)
+            .encrypt_in_place_detached(nonce.as_bytes().into(), aad, buf)
             .expect("in-place encrypt cannot fail on a valid buffer");
         buf.extend_from_slice(&tag);
     }
 
-    fn decrypt_in_place(&self, nonce: &Nonce, buf: &mut Vec<u8>) -> Result<(), AeadError> {
+    fn decrypt_in_place(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<(), AeadError> {
         use aes_gcm::aead::AeadInPlace as _;
         if buf.len() < TAG_LEN {
             return Err(AeadError::AuthFailed);
@@ -225,7 +248,7 @@ impl Aead for Aes256Gcm {
         tag.copy_from_slice(&buf[split..]);
         let tag = aes_gcm::Tag::from(tag);
         self.0
-            .decrypt_in_place_detached(nonce.as_bytes().into(), &[], &mut buf[..split], &tag)
+            .decrypt_in_place_detached(nonce.as_bytes().into(), aad, &mut buf[..split], &tag)
             .map_err(|_| AeadError::AuthFailed)?;
         // `*_detached` не трогает хвост буфера: тег остаётся в нём.
         // Отрезаем, иначе вызывающий получит мусор после пейлоада.
@@ -277,15 +300,18 @@ mod tests {
         let key = Key::from_bytes(&[7u8; KEY_LEN]);
         let aead = A::new(&key);
         let nonce = Nonce::from_bytes(&[9u8; NONCE_LEN]);
+        // AAD непустой: именно с ним работает транспортный заголовок
+        // (индекс сессии), и проверять надо рабочий путь, а не пустышку.
+        let aad = 0x0700_0000u32.to_le_bytes();
 
         let original = b"wirelite payload that must survive the roundtrip";
         let mut buf = original.to_vec();
 
-        aead.encrypt_in_place(&nonce, &mut buf);
+        aead.encrypt_in_place(&nonce, &aad, &mut buf);
         assert_eq!(buf.len(), original.len() + TAG_LEN);
         assert_ne!(&buf[..original.len()], original, "ciphertext must differ");
 
-        aead.decrypt_in_place(&nonce, &mut buf).unwrap();
+        aead.decrypt_in_place(&nonce, &aad, &mut buf).unwrap();
         assert_eq!(&buf, original);
     }
 
@@ -300,15 +326,32 @@ mod tests {
     }
 
     #[test]
+    fn wrong_aad_fails_auth() {
+        // Индекс сессии ходит в AAD: подмена индекса у перехваченного
+        // пакета обязана ломать тег — иначе пакет можно было бы
+        // «перенаправить» другой сессии, не зная ключа.
+        let key = Key::from_bytes(&[5u8; KEY_LEN]);
+        let aead = ChaCha20Poly1305::new(&key);
+        let nonce = Nonce::from_bytes(&[1u8; NONCE_LEN]);
+
+        let mut buf = b"secret".to_vec();
+        aead.encrypt_in_place(&nonce, &7u32.to_le_bytes(), &mut buf);
+        assert_eq!(
+            aead.decrypt_in_place(&nonce, &8u32.to_le_bytes(), &mut buf),
+            Err(AeadError::AuthFailed)
+        );
+    }
+
+    #[test]
     fn wrong_key_fails_auth() {
         let nonce = Nonce::from_bytes(&[1u8; NONCE_LEN]);
         let good = ChaCha20Poly1305::new(&Key::from_bytes(&[1u8; KEY_LEN]));
         let bad = ChaCha20Poly1305::new(&Key::from_bytes(&[2u8; KEY_LEN]));
 
         let mut buf = b"secret".to_vec();
-        good.encrypt_in_place(&nonce, &mut buf);
+        good.encrypt_in_place(&nonce, &[], &mut buf);
         assert_eq!(
-            bad.decrypt_in_place(&nonce, &mut buf),
+            bad.decrypt_in_place(&nonce, &[], &mut buf),
             Err(AeadError::AuthFailed)
         );
     }
@@ -318,9 +361,9 @@ mod tests {
         let key = Key::from_bytes(&[3u8; KEY_LEN]);
         let aead = ChaCha20Poly1305::new(&key);
         let mut buf = b"secret".to_vec();
-        aead.encrypt_in_place(&Nonce::from_bytes(&[1u8; NONCE_LEN]), &mut buf);
+        aead.encrypt_in_place(&Nonce::from_bytes(&[1u8; NONCE_LEN]), &[], &mut buf);
         assert_eq!(
-            aead.decrypt_in_place(&Nonce::from_bytes(&[2u8; NONCE_LEN]), &mut buf),
+            aead.decrypt_in_place(&Nonce::from_bytes(&[2u8; NONCE_LEN]), &[], &mut buf),
             Err(AeadError::AuthFailed)
         );
     }
@@ -332,10 +375,10 @@ mod tests {
         let nonce = Nonce::from_bytes(&[5u8; NONCE_LEN]);
 
         let mut buf = b"secret".to_vec();
-        aead.encrypt_in_place(&nonce, &mut buf);
+        aead.encrypt_in_place(&nonce, &[], &mut buf);
         buf[0] ^= 1;
         assert_eq!(
-            aead.decrypt_in_place(&nonce, &mut buf),
+            aead.decrypt_in_place(&nonce, &[], &mut buf),
             Err(AeadError::AuthFailed)
         );
     }
@@ -348,7 +391,7 @@ mod tests {
         // Короче тега — не даже кандидат на проверку.
         let mut buf = vec![0u8; TAG_LEN - 1];
         assert_eq!(
-            aead.decrypt_in_place(&nonce, &mut buf),
+            aead.decrypt_in_place(&nonce, &[], &mut buf),
             Err(AeadError::AuthFailed)
         );
     }
@@ -367,9 +410,9 @@ mod tests {
         let aead = ChaCha20Poly1305::new(&key);
         let nonce = Nonce::from_bytes(&[0x12; NONCE_LEN]);
         let mut buf: Vec<u8> = Vec::new();
-        aead.encrypt_in_place(&nonce, &mut buf);
+        aead.encrypt_in_place(&nonce, &[], &mut buf);
         assert_eq!(buf.len(), TAG_LEN);
-        aead.decrypt_in_place(&nonce, &mut buf).unwrap();
+        aead.decrypt_in_place(&nonce, &[], &mut buf).unwrap();
         assert!(buf.is_empty());
     }
 

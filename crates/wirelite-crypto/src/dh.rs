@@ -88,6 +88,18 @@ impl StaticDhCache {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRng;
 
+impl OsRng {
+    /// Заполняет буфер случайными байтами ОС.
+    ///
+    /// Отдельный метод, а не только `RngCore`: трейт живёт в `rand_core`,
+    /// и крейты без этой зависимости (например, `wirelite-session`)
+    /// не смогли бы звать генератор без нового графа зависимостей.
+    pub fn fill(dest: &mut [u8]) {
+        getrandom::getrandom(dest)
+            .expect("OS CSPRNG must not fail; failure is unrecoverable");
+    }
+}
+
 impl RngCore for OsRng {
     fn next_u32(&mut self) -> u32 {
         let mut b = [0u8; 4];

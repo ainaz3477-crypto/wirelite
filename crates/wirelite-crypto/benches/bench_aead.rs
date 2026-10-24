@@ -58,7 +58,7 @@ fn bench_encrypt(c: &mut Criterion) {
                     for _ in 0..PACKETS_PER_ITER {
                         buf.clear();
                         buf.extend_from_slice(p);
-                        aead.encrypt_in_place(&nonce, &mut buf);
+                        aead.encrypt_in_place(&nonce, &[], &mut buf);
                         std::hint::black_box(&buf);
                     }
                 });
@@ -72,7 +72,7 @@ fn bench_encrypt(c: &mut Criterion) {
                 for _ in 0..PACKETS_PER_ITER {
                     buf.clear();
                     buf.extend_from_slice(p);
-                    aead.encrypt_in_place(&nonce, &mut buf);
+                    aead.encrypt_in_place(&nonce, &[], &mut buf);
                     std::hint::black_box(&buf);
                 }
             });
@@ -91,7 +91,7 @@ fn bench_decrypt(c: &mut Criterion) {
         let cipher = {
             let aead = ChaCha20Poly1305::new(&key);
             let mut buf = vec![0x5Au8; size];
-            aead.encrypt_in_place(&nonce, &mut buf);
+            aead.encrypt_in_place(&nonce, &[], &mut buf);
             buf
         };
 
@@ -106,7 +106,7 @@ fn bench_decrypt(c: &mut Criterion) {
                     for _ in 0..PACKETS_PER_ITER {
                         buf.clear();
                         buf.extend_from_slice(ct);
-                        aead.decrypt_in_place(&nonce, &mut buf).unwrap();
+                        aead.decrypt_in_place(&nonce, &[], &mut buf).unwrap();
                         std::hint::black_box(&buf);
                     }
                 });
@@ -139,7 +139,7 @@ fn bench_overhead(c: &mut Criterion) {
             for _ in 0..PACKETS_PER_ITER {
                 buf.clear();
                 buf.resize(size, 0);
-                aead.encrypt_in_place(&nonce, &mut buf);
+                aead.encrypt_in_place(&nonce, &[], &mut buf);
             }
         });
     });

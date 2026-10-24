@@ -615,11 +615,11 @@ mod tests {
 
         let mut buf = payload.to_vec();
         buf.resize(plain_len, 0); // паддинг нулями
-        aead.encrypt_in_place(&nonce, &mut buf);
+        aead.encrypt_in_place(&nonce, &[], &mut buf);
         assert_eq!(buf.len(), target);
 
         let mut out = buf.clone();
-        aead.decrypt_in_place(&nonce, &mut out).unwrap();
+        aead.decrypt_in_place(&nonce, &[], &mut out).unwrap();
         assert_eq!(&out[..payload.len()], payload);
         assert!(out[payload.len()..].iter().all(|&b| b == 0));
     }

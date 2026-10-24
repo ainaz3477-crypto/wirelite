@@ -19,8 +19,12 @@
 //! * **Нет аллокаций в горячем пути.** `BatchBuffer` и scratch-буфер
 //!   живут дольше одной операции.
 
+use std::net::SocketAddr;
+
 use wirelite_crypto::aead::{Aead, AeadKind, Key, KeyInit, Nonce, default_aead};
-use wirelite_crypto::{KEY_LEN, MAX_AEAD_PAYLOAD, MAX_PACKET_SIZE, TAG_LEN, TRANSPORT_HEADER_LEN};
+use wirelite_crypto::{
+    KEY_LEN, MAX_AEAD_PAYLOAD, MAX_PACKET_SIZE, SESSION_IDX_LEN, TAG_LEN, TRANSPORT_HEADER_LEN,
+};
 use wirelite_proto::camouflage::{Camouflage, SizeClass};
 use zeroize::Zeroize;
 
@@ -128,20 +132,21 @@ impl BatchBuffer {
     }
 }
 
-/// Шифрует один пакет: `counter || salt` остаётся открытым,
+/// Шифрует один пакет: `index || counter || salt` остаётся открытым,
 /// `payload` шифруется, тег дописывается в конец.
 ///
-/// **Заголовок намеренно не шифруется.** Он и есть AEAD-nonce: принимающая
-/// сторона читает `counter || salt` из первых 12 байт, восстанавливает
-/// nonce и только потом расшифровывает. Если зашифровать заголовок,
-/// nonce нельзя будет восстановить, а сам заголовок всё равно придётся
-/// читать открытым.
+/// **Заголовок намеренно не шифруется.** Nonce восстанавливается из
+/// открытых `counter || salt` (байты 4..16); индекс сессии в байтах 0..4
+/// нужен принимающей стороне ДО расшифровки — по нему выбирается сессия,
+/// а не по адресу отправителя (роуминг).
 ///
-/// Открытый заголовок не создаёт дыры: подмена `counter` или `salt`
-/// ломает проверку тега, поэтому подделка отбрасывается. Именно так
-/// работает и WireGuard.
+/// Открытый заголовок не создаёт дыры: подмена `counter`, `salt` или
+/// `index` ломает проверку тега — счётчик и соль входят в nonce, индекс
+/// покрывается тегом как associated data. Именно так работает WireGuard,
+/// только там индекс лежит в байтах 4..8 после типа сообщения.
 pub fn seal_packet(
     aead: &impl Aead,
+    index: u32,
     salt: [u8; 8],
     counter: u32,
     payload: &[u8],
@@ -150,13 +155,16 @@ pub fn seal_packet(
 ) -> Result<(), SealError> {
     buf.clear();
 
-    // Открытый заголовок: 4 байта little-endian счётчика + 8 байт salt.
+    // Открытый заголовок: индекс принимающего + счётчик + соль.
+    buf.extend_from_slice(&index.to_le_bytes());
     buf.extend_from_slice(&counter.to_le_bytes());
     buf.extend_from_slice(&salt);
     debug_assert_eq!(buf.len(), TRANSPORT_HEADER_LEN);
 
-    // Nonce = ровно эти 12 байт.
-    let nonce = Nonce::from_bytes(&buf[..TRANSPORT_HEADER_LEN]);
+    // Nonce = counter || salt, байты 4..16. Индекс в nonce НЕ входит:
+    // он адресный, а не случайный, и его место — в AAD.
+    let nonce = Nonce::from_bytes(&buf[SESSION_IDX_LEN..TRANSPORT_HEADER_LEN]);
+    let aad = &buf[..SESSION_IDX_LEN];
 
     // Шифруем payload отдельно: тег должен оказаться сразу за ним,
     // а не в конце всего пакета. Поэтому тело — отдельный буфер,
@@ -164,7 +172,7 @@ pub fn seal_packet(
     let mut body = std::mem::take(scratch);
     body.clear();
     body.extend_from_slice(payload);
-    aead.encrypt_in_place(&nonce, &mut body);
+    aead.encrypt_in_place(&nonce, aad, &mut body);
     buf.extend_from_slice(&body);
     *scratch = body;
 
@@ -173,29 +181,36 @@ pub fn seal_packet(
 
 /// Расшифровывает один пакет in-place.
 ///
-/// Возвращает счётчик и открытый пейлоад. При ошибке аутентификации
-/// содержимое буфера **не определено** и не должно использоваться.
+/// Возвращает индекс сессии, счётчик и открытый пейлоад. При ошибке
+/// аутентификации содержимое буфера **не определено** и не должно
+/// использоваться.
 pub fn open_packet<'a>(
     aead: &impl Aead,
     buf: &'a mut Vec<u8>,
     scratch: &mut Vec<u8>,
-) -> Result<(u32, &'a [u8]), SealError> {
+) -> Result<(u32, u32, &'a [u8]), SealError> {
     if buf.len() < TRANSPORT_HEADER_LEN + TAG_LEN {
         return Err(SealError::TooShort);
     }
 
+    let mut index_bytes = [0u8; SESSION_IDX_LEN];
+    index_bytes.copy_from_slice(&buf[..SESSION_IDX_LEN]);
+    let index = u32::from_le_bytes(index_bytes);
+
     let mut counter_bytes = [0u8; 4];
-    counter_bytes.copy_from_slice(&buf[..4]);
+    counter_bytes.copy_from_slice(&buf[SESSION_IDX_LEN..SESSION_IDX_LEN + 4]);
     let counter = u32::from_le_bytes(counter_bytes);
 
-    // Nonce лежит в открытом заголовке — так и было задумано в seal_packet.
-    let nonce = Nonce::from_bytes(&buf[..TRANSPORT_HEADER_LEN]);
+    // Nonce и AAD лежат в открытом заголовке — так и было задумано
+    // в seal_packet.
+    let nonce = Nonce::from_bytes(&buf[SESSION_IDX_LEN..TRANSPORT_HEADER_LEN]);
+    let aad = &buf[..SESSION_IDX_LEN];
 
     let mut body = std::mem::take(scratch);
     body.clear();
     body.extend_from_slice(&buf[TRANSPORT_HEADER_LEN..]);
     let result = aead
-        .decrypt_in_place(&nonce, &mut body)
+        .decrypt_in_place(&nonce, aad, &mut body)
         .map_err(|_| SealError::AuthFailed);
 
     if result.is_ok() {
@@ -213,7 +228,7 @@ pub fn open_packet<'a>(
     *scratch = body;
 
     result?;
-    Ok((counter, &buf[TRANSPORT_HEADER_LEN..]))
+    Ok((index, counter, &buf[TRANSPORT_HEADER_LEN..]))
 }
 
 /// Ошибка упаковки/распаковки.
@@ -249,6 +264,43 @@ impl std::fmt::Display for SealError {
 }
 
 impl std::error::Error for SealError {}
+
+/// Индексы сессии для демультиплексирования и роуминга (этап 3).
+///
+/// `local` — наш индекс: именно его пир кладёт в заголовок СВОИХ
+/// пакетов, и по нему мы находим сессию в [`PeerTable`] без доверия
+/// к адресу отправителя. `peer` — индекс пира: его мы кладём в заголовок
+/// своих пакетов.
+///
+/// В WireGuard то же самое: Init/Response обмениваются `sender_idx`,
+/// и транспортные пакеты несут receiver-индекс принимающей стороны.
+/// Разница одна: у нас индекс назначается без handshake — заранее или
+/// случайно, а handshake (этап 4) проверит коллизии и подменит значения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionIds {
+    /// Наш индекс: адресует НАС у пира.
+    pub local: u32,
+    /// Индекс пира: адресует пира у нас.
+    pub peer: u32,
+}
+
+impl SessionIds {
+    /// Пара случайных индексов.
+    ///
+    /// Коллизия двух сессий на одном сокете даёт мусорный demux (пакет
+    /// уйдёт не той сессии и отвергнется тегом), а не дыру, поэтому
+    /// 32 случайных бит достаточно. WireGuard генерирует так же.
+    pub fn random() -> Self {
+        let mut local = [0u8; 4];
+        let mut peer = [0u8; 4];
+        wirelite_crypto::OsRng::fill(&mut local);
+        wirelite_crypto::OsRng::fill(&mut peer);
+        Self {
+            local: u32::from_le_bytes(local),
+            peer: u32::from_le_bytes(peer),
+        }
+    }
+}
 
 /// Сессия: ключи, счётчики, маскировка.
 ///
@@ -293,6 +345,8 @@ pub struct Session {
     /// вызова `seal_packet`, и переиспользовать его для паддинга значило
     /// бы затереть то, что шифруется прямо сейчас.
     pad_buf: Vec<u8>,
+    /// Индексы сессии: чьим именем шифруем и как нас находят.
+    ids: SessionIds,
     camo: Camouflage,
 }
 
@@ -321,8 +375,18 @@ impl Session {
         session_seed: [u8; 32],
         padding: bool,
         max_size: u16,
+        ids: SessionIds,
     ) -> Self {
-        Self::with_aead(sending, receiving, salt, session_seed, padding, max_size, default_aead())
+        Self::with_aead(
+            sending,
+            receiving,
+            salt,
+            session_seed,
+            padding,
+            max_size,
+            default_aead(),
+            ids,
+        )
     }
 
     /// То же, но с явным AEAD. Нужен тестам и бенчам, чтобы гонять
@@ -335,6 +399,7 @@ impl Session {
         padding: bool,
         max_size: u16,
         aead: AeadKind,
+        ids: SessionIds,
     ) -> Self {
         Self {
             sending: Key::from_bytes(sending),
@@ -347,6 +412,7 @@ impl Session {
             send_counter: 0,
             scratch: Vec::with_capacity(max_size as usize + TAG_LEN),
             pad_buf: Vec::with_capacity(MAX_AEAD_PAYLOAD.max(max_size as usize)),
+            ids,
             camo: Camouflage::new(&session_seed, padding, max_size),
         }
     }
@@ -354,6 +420,16 @@ impl Session {
     /// Какой AEAD выбрала сессия.
     pub fn aead(&self) -> AeadKind {
         self.aead
+    }
+
+    /// Индексы сессии.
+    pub fn ids(&self) -> SessionIds {
+        self.ids
+    }
+
+    /// Наш локальный индекс: по нему пир адресует пакеты нам.
+    pub fn local_idx(&self) -> u32 {
+        self.ids.local
     }
 
     /// Шифрует исходящий пакет в батч-буфер.
@@ -410,6 +486,7 @@ impl Session {
                 use wirelite_crypto::aead::ChaCha20Poly1305;
                 seal_packet(
                     &ChaCha20Poly1305::new(&self.sending),
+                    self.ids.peer,
                     self.salt,
                     counter,
                     padded,
@@ -421,6 +498,7 @@ impl Session {
                 use wirelite_crypto::aead::Aes256Gcm;
                 seal_packet(
                     &Aes256Gcm::new(&self.sending),
+                    self.ids.peer,
                     self.salt,
                     counter,
                     padded,
@@ -531,7 +609,16 @@ impl Session {
                 open_packet(&Aes256Gcm::new(&self.receiving), buf, &mut self.scratch)
             }
         };
-        let (counter, payload) = result?;
+        let (index, counter, _) = result?;
+        // Пакет адресован нашему индексу. Тег уже покрыл индекс как AAD,
+        // поэтому чужой индекс сюда физически не попадёт, но сверка
+        // дешёвая (одно сравнение), а защита оказывается двойной: даже
+        // если вызывающий прислал буфер не той сессии, мы не примем
+        // пакет и не сдвинем чужое replay-окно.
+        if index != self.ids.local {
+            return Err(SealError::AuthFailed);
+        }
+        let payload = &buf[TRANSPORT_HEADER_LEN..];
         if !self.check_replay(counter) {
             return Err(SealError::AuthFailed);
         }
@@ -549,6 +636,146 @@ impl Session {
     pub fn recv_max(&self) -> u32 {
         self.recv_max
     }
+}
+
+/// Таблица пиров: демультиплексирование по индексу + роуминг адреса.
+///
+/// Это и есть этап 3 роадмапа. Идентичность сессии — её индекс в
+/// заголовке пакета, а не адрес отправителя: мобильный клиент меняет
+/// IP, пакет приходит с нового адреса, и сессия обязана пережить это.
+/// Так работает WireGuard (`device.indexTable.Lookup` +
+/// `peer.SetEndpointFromPacket` в `wireguard-go/receive.go`).
+///
+/// Смена адреса происходит **только** после успешной расшифровки:
+/// `open_authenticate` обновляет endpoint лишь когда тег сошёлся.
+/// Иначе любой мог бы перехватить чужой трафик подменой source-адреса
+/// в UDP-заголовке — а так подмена отбрасывается тегом, не долетев
+/// до таблицы.
+///
+/// Таблица — не сеть: она не открывает сокетов и не знает, откуда
+/// взялся `SocketAddr`. Ей адрес приносит вызывающий.
+pub struct PeerTable {
+    peers: Vec<PeerEntry>,
+}
+
+struct PeerEntry {
+    /// Локальный индекс сессии: ключ демультиплексирования.
+    local_idx: u32,
+    session: Session,
+    /// Куда отправлять пакеты этой сессии. Обновляется только
+    /// аутентифицированным трафиком.
+    endpoint: SocketAddr,
+}
+
+/// Ошибка таблицы пиров.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerError {
+    /// Индекс из пакета не принадлежит ни одной сессии.
+    ///
+    /// Это не ошибка, а фон: UDP-порт открыт в интернет, и мусор
+    /// с чужими индексами — норма. Отличать от [`SealError`] нужно,
+    /// чтобы счётчик мусора не смешивался со счётчиком подделок.
+    UnknownIndex(u32),
+    /// Расшифровка не прошла. Endpoint при этом НЕ обновляется.
+    Seal(SealError),
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PeerError::UnknownIndex(idx) => {
+                write!(f, "no session for index {idx:#x}")
+            }
+            PeerError::Seal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PeerError {}
+
+impl PeerTable {
+    pub fn new() -> Self {
+        Self { peers: Vec::new() }
+    }
+
+    /// Добавляет сессию с начальным адресом пира.
+    pub fn insert(&mut self, session: Session, endpoint: SocketAddr) {
+        self.peers.push(PeerEntry {
+            local_idx: session.local_idx(),
+            session,
+            endpoint,
+        });
+    }
+
+    /// Расшифровывает датаграмму и, при успехе, обновляет адрес пира.
+    ///
+    /// Возвращает счётчик и открытый пейлоад. Три исхода:
+    /// - индекс неизвестен → `UnknownIndex`, таблица не тронута;
+    /// - тег не сошёлся → `Seal(AuthFailed)`, адрес не обновлён;
+    /// - успех → адрес пира теперь `from` (даже если совпадает).
+    pub fn open_authenticate<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+        from: SocketAddr,
+    ) -> Result<(u32, &'a [u8]), PeerError> {
+        let index = peek_index(buf).ok_or(PeerError::Seal(SealError::TooShort))?;
+        let entry = self
+            .peers
+            .iter_mut()
+            .find(|e| e.local_idx == index)
+            .ok_or(PeerError::UnknownIndex(index))?;
+        let result = entry.session.open(buf);
+        if result.is_ok() {
+            // Роуминг: адрес доверяет только аутентифицированный пакет.
+            entry.endpoint = from;
+        }
+        let (counter, payload) = result.map_err(PeerError::Seal)?;
+        Ok((counter, payload))
+    }
+
+    /// Текущий адрес пира по локальному индексу сессии.
+    ///
+    /// Отправлять надо всегда сюда, а не по адресу из конфига:
+    /// иначе ответы уйдут по старому адресу после роуминга.
+    pub fn endpoint(&self, local_idx: u32) -> Option<SocketAddr> {
+        self.peers
+            .iter()
+            .find(|e| e.local_idx == local_idx)
+            .map(|e| e.endpoint)
+    }
+
+    /// Доступ к сессии пира — например, чтобы зашифровать ответ.
+    pub fn session_mut(&mut self, local_idx: u32) -> Option<&mut Session> {
+        self.peers
+            .iter_mut()
+            .find(|e| e.local_idx == local_idx)
+            .map(|e| &mut e.session)
+    }
+
+    /// Сколько пиров в таблице.
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+}
+
+impl Default for PeerTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Читает индекс сессии из первых байт датаграммы без расшифровки.
+///
+/// `None` — датаграмма короче поля индекса: мусор из интернета.
+fn peek_index(buf: &[u8]) -> Option<u32> {
+    if buf.len() < SESSION_IDX_LEN {
+        return None;
+    }
+    Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
 }
 
 /// Добивает payload нулями до `len`, переиспользуя буфер `out`.
@@ -580,8 +807,17 @@ mod tests {
         let b = [seed + 1; KEY_LEN];
         let sa = [seed; 8];
         let sb = [seed + 1; 8];
-        let s1 = Session::new(&a, &b, sa, [seed; 32], true, 1440);
-        let s2 = Session::new(&b, &a, sb, [seed; 32], true, 1440);
+        // Индексы зеркальны: local одной стороны — peer другой.
+        let ids1 = SessionIds {
+            local: 0x1111_0000 | seed as u32,
+            peer: 0x2222_0000 | seed as u32,
+        };
+        let ids2 = SessionIds {
+            local: ids1.peer,
+            peer: ids1.local,
+        };
+        let s1 = Session::new(&a, &b, sa, [seed; 32], true, 1440, ids1);
+        let s2 = Session::new(&b, &a, sb, [seed; 32], true, 1440, ids2);
         (s1, s2)
     }
 
@@ -680,14 +916,20 @@ mod tests {
         let mut batch = BatchBuffer::default();
         tx.seal_into(&payload, &mut batch).unwrap();
         let wire = &batch.ready()[0];
-        // 100 байт → класс 128 на проводе:
-        // 128 − 12 (заголовок) − 16 (тег) = 100 байт payload.
-        assert_eq!(wire.len(), 128);
+        // Заголовок вырос до 16 байт (индекс сессии), поэтому класс 128
+        // вмещает только 128 − 16 − 16 = 96 байт payload. Для 100 байт
+        // класс уже не хватает, и padding отключается — пакет уходит
+        // ровно 16 + 100 + 16 = 132 байта.
+        //
+        // Это известный дрейф: окно payload'ов, не попадающих в класс,
+        // выросло на 4 байта (96..128 вместо 100..128). Пересчёт границ
+        // классов с учётом накладных расходов — этап 8 (SPEC §4.3),
+        // вместе с вероятностным padding.
+        assert_eq!(wire.len(), TRANSPORT_HEADER_LEN + 100 + TAG_LEN);
 
         let mut copy = wire.clone();
         let (_c, opened) = rx.open(&mut copy).unwrap();
         assert_eq!(&opened[..100], &payload[..]);
-        assert!(opened[100..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -702,7 +944,7 @@ mod tests {
         let wire = batch.ready()[0].clone();
         // Без паддинга: ровно заголовок + payload + тег.
         assert_eq!(wire.len(), TRANSPORT_HEADER_LEN + payload.len() + TAG_LEN);
-        assert_eq!(wire.len(), 1478);
+        assert_eq!(wire.len(), 1482);
 
         // И пакет обязан дойти: получатель не знает про max_size.
         let mut copy = wire;
@@ -729,12 +971,11 @@ mod tests {
             tx.seal_into(b"same payload", &mut batch).unwrap();
         }
         let ready = batch.ready();
-        // Первые 12 байт — открытый заголовок counter||salt.
-        // Счётчик растёт, поэтому заголовки обязаны различаться:
-        // одинаковые nonce приведут к катастрофической потере
-        // стойкости AEAD.
-        assert_ne!(&ready[0][..12], &ready[1][..12]);
-        assert_ne!(&ready[1][..12], &ready[2][..12]);
+        // Nonce — байты 4..16 заголовка (counter||salt). Счётчик растёт,
+        // поэтому nonce обязаны различаться: повтор nonce под одним
+        // ключом — катастрофическая потеря стойкости AEAD.
+        assert_ne!(&ready[0][4..16], &ready[1][4..16]);
+        assert_ne!(&ready[1][4..16], &ready[2][4..16]);
     }
 
     fn session_pair_with(kind: AeadKind, seed: u8) -> (Session, Session) {
@@ -742,8 +983,16 @@ mod tests {
         let b = [seed + 1; KEY_LEN];
         let sa = [seed; 8];
         let sb = [seed + 1; 8];
-        let s1 = Session::with_aead(&a, &b, sa, [seed; 32], true, 1440, kind);
-        let s2 = Session::with_aead(&b, &a, sb, [seed; 32], true, 1440, kind);
+        let ids1 = SessionIds {
+            local: 0x1111_0000 | seed as u32,
+            peer: 0x2222_0000 | seed as u32,
+        };
+        let ids2 = SessionIds {
+            local: ids1.peer,
+            peer: ids1.local,
+        };
+        let s1 = Session::with_aead(&a, &b, sa, [seed; 32], true, 1440, kind, ids1);
+        let s2 = Session::with_aead(&b, &a, sb, [seed; 32], true, 1440, kind, ids2);
         (s1, s2)
     }
 
@@ -827,7 +1076,8 @@ mod tests {
         let wire = batch.ready()[0].clone();
 
         let mut forged = wire.clone();
-        forged[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        // Счётчик лежит в байтах 4..8, за индексом сессии.
+        forged[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             rx.open(&mut forged).unwrap_err(),
             SealError::AuthFailed,
@@ -855,7 +1105,8 @@ mod tests {
         tx.seal_into(b"b", &mut batch).unwrap();
         tx.seal_into(b"c", &mut batch).unwrap();
         let third = batch.ready()[2].clone();
-        assert_eq!(u32::from_le_bytes([third[0], third[1], third[2], third[3]]), 2);
+        // Счётчик — байты 4..8 заголовка, за индексом сессии.
+        assert_eq!(u32::from_le_bytes([third[4], third[5], third[6], third[7]]), 2);
 
         // Первым приходит пакет со счётчиком 2 — он и задаёт recv_max.
         let mut p = third.clone();
@@ -914,5 +1165,152 @@ mod tests {
             "слот зарезервирован всего на {} байт, пакет вырастет до класса",
             batch.packets[idx].capacity()
         );
+    }
+
+    #[test]
+    fn header_layout_is_index_counter_salt() {
+        // Спецификация §2: индекс (4) || счётчик (4) || соль (8).
+        // Проверяем побайтово, потому что разбор заголовка ведут
+        // обе стороны независимо, и расхождение в одно поле выглядит
+        // на проводе как «AEAD не работает».
+        let (mut tx, _) = session_pair(18);
+        let ids = tx.ids();
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"layout", &mut batch).unwrap();
+        let wire = &batch.ready()[0];
+
+        assert_eq!(
+            u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]),
+            ids.peer,
+            "байты 0..4 — индекс принимающей стороны"
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]),
+            0,
+            "байты 4..8 — счётчик, первый пакет"
+        );
+        assert_eq!(&wire[8..16], &tx.salt, "байты 8..16 — соль");
+    }
+
+    #[test]
+    fn tampered_index_is_rejected_by_the_tag() {
+        // Индекс покрывается тегом как AAD: перехваченный пакет нельзя
+        // переадресовать другой сессии, не зная ключа.
+        let (mut tx, mut rx) = session_pair(19);
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"redirect me", &mut batch).unwrap();
+        let wire = batch.ready()[0].clone();
+
+        let mut redirected = wire.clone();
+        redirected[..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(rx.open(&mut redirected).unwrap_err(), SealError::AuthFailed);
+
+        // И подмена не сломала сессию: оригинал всё ещё принимается.
+        let mut good = wire;
+        assert!(rx.open(&mut good).is_ok());
+    }
+
+    #[test]
+    fn open_rejects_packet_addressed_to_another_session() {
+        // Даже с одинаковыми ключами: пакет с чужим индексом не принимается.
+        // Сверка индекса в `Session::open` — двойной контур после AAD.
+        let ids = SessionIds {
+            local: 100,
+            peer: 200,
+        };
+        let key = [42u8; KEY_LEN];
+        let salt = [7u8; 8];
+        let mut tx = Session::new(&key, &key, salt, [7u8; 32], false, 1440, ids);
+        // Ключи и соль одинаковые — отличается только индекс.
+        let mut stranger = Session::new(&key, &key, salt, [7u8; 32], false, 1440, SessionIds {
+            local: 300,
+            peer: 400,
+        });
+
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"who is this", &mut batch).unwrap();
+        let mut wire = batch.ready()[0].clone();
+        // Пакет адресован индексу 100, а сессия stranger ждёт 300.
+        assert_eq!(stranger.open(&mut wire).unwrap_err(), SealError::AuthFailed);
+    }
+
+    #[test]
+    fn peer_table_routes_by_index_not_by_address() {
+        // Ядро роуминга: демультиплексирование по индексу, смена адреса
+        // только после успешной аутентификации.
+        let (mut tx, rx) = session_pair(20);
+        // Ключ таблицы — локальный индекс ПРИНИМАЮЩЕЙ стороны:
+        // именно его tx кладёт в заголовок как индекс получателя.
+        let rx_idx = rx.local_idx();
+        assert_eq!(rx_idx, tx.ids().peer);
+        let addr1: SocketAddr = "10.0.0.1:1111".parse().unwrap();
+        let addr2: SocketAddr = "10.0.0.2:2222".parse().unwrap();
+        let attacker: SocketAddr = "10.6.6.6:6666".parse().unwrap();
+
+        let mut table = PeerTable::new();
+        table.insert(rx, addr1);
+        assert_eq!(table.endpoint(rx_idx), Some(addr1));
+
+        // Настоящий пакет с нового адреса — роуминг.
+        let mut batch = BatchBuffer::default();
+        tx.seal_into(b"from new address", &mut batch).unwrap();
+        let mut wire = batch.ready()[0].clone();
+        let (_c, payload) = table.open_authenticate(&mut wire, addr2).unwrap();
+        assert!(payload.starts_with(b"from new address"));
+        assert_eq!(
+            table.endpoint(rx_idx),
+            Some(addr2),
+            "адрес обязан переехать за аутентифицированным пакетом"
+        );
+
+        // Подделка от атакующего не двигает адрес: тег не сойдётся.
+        let mut forged = batch.ready()[0].clone();
+        forged[TRANSPORT_HEADER_LEN] ^= 0xff;
+        assert_eq!(
+            table.open_authenticate(&mut forged, attacker),
+            Err(PeerError::Seal(SealError::AuthFailed))
+        );
+        assert_eq!(
+            table.endpoint(rx_idx),
+            Some(addr2),
+            "подделка не имеет права менять адрес пира"
+        );
+    }
+
+    #[test]
+    fn peer_table_drops_unknown_index_without_touching_sessions() {
+        // UDP-порт открыт в интернет: мусор с неизвестными индексами —
+        // норма, и он обязан отличаться от подделки под известную сессию.
+        let (_tx, rx) = session_pair(21);
+        let ids = rx.ids();
+        let mut table = PeerTable::new();
+        table.insert(rx, "10.0.0.1:1111".parse().unwrap());
+
+        // Датаграмма с неизвестным индексом.
+        let mut junk = vec![0u8; TRANSPORT_HEADER_LEN + TAG_LEN + 10];
+        junk[..4].copy_from_slice(&0xFEED_FACEu32.to_le_bytes());
+        assert_eq!(
+            table.open_authenticate(&mut junk, "10.9.9.9:9999".parse().unwrap()),
+            Err(PeerError::UnknownIndex(0xFEED_FACE))
+        );
+
+        // Датаграмма короче поля индекса — тоже фон, не подделка.
+        let mut tiny = vec![0u8; 3];
+        assert_eq!(
+            table.open_authenticate(&mut tiny, "10.9.9.9:9999".parse().unwrap()),
+            Err(PeerError::Seal(SealError::TooShort))
+        );
+
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.endpoint(ids.local), Some("10.0.0.1:1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn session_ids_random_are_distinct() {
+        // Случайные индексы обязаны отличаться: совпадение local у двух
+        // сессий на одном сокете — коллизия демультиплексирования.
+        let a = SessionIds::random();
+        let b = SessionIds::random();
+        assert_ne!(a.local, b.local, "коллизия 32-битных индексов в тесте");
     }
 }

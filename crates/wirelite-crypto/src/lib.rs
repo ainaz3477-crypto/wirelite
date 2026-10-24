@@ -29,12 +29,22 @@ pub const MAX_PACKET_SIZE: usize = 1500;
 pub const MAX_AEAD_PAYLOAD: usize = MAX_PACKET_SIZE - TRANSPORT_HEADER_LEN - TAG_LEN;
 
 /// Заголовок транспортного пакета в WireLite: 4 байта little-endian
-/// счётчика + 8 байт `salt` = 12 байт.
+/// индекса сессии + 4 байта счётчика + 8 байт `salt` = 16 байт.
 ///
-/// Из них 12 байт — это ровно AEAD-nonce (счётчик || salt), поэтому
-/// overhead совпадает с nonce, а не тратится дважды. У WireGuard
-/// здесь 16 байт: там заголовок шифруется отдельно от nonce.
-pub const TRANSPORT_HEADER_LEN: usize = 12;
+/// Индекс сессии — локальный индекс ПРИНИМАЮЩЕЙ стороны: по нему
+/// демультиплексируются пакеты без доверия адресу отправителя (роуминг,
+/// этап 3). Индекс покрывается AEAD-тегом как associated data.
+///
+/// Из заголовка 12 байт — это ровно AEAD-nonce (счётчик || salt),
+/// поэтому nonce не тратится дважды. Ровно как у WireGuard: там тоже
+/// 16 байт (тип + reserved + receiver index + counter), но nonce
+/// считается отдельно от заголовка.
+pub const TRANSPORT_HEADER_LEN: usize = SESSION_IDX_LEN + NONCE_LEN;
+
+/// Поле индекса сессии в заголовке транспортного пакета.
+///
+/// u32 little-endian, как receiver index в WireGuard.
+pub const SESSION_IDX_LEN: usize = 4;
 
 /// AEAD-тег. ChaCha20-Poly1305 и AES-GCM оба дают 16 байт, Ascon-128 — 16.
 pub const TAG_LEN: usize = 16;
@@ -56,10 +66,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_header_is_exactly_nonce_len() {
-        // Заголовок совпадает с nonce и не тратится дважды — в этом
-        // и состоит экономия 4 байт против WireGuard.
-        assert_eq!(TRANSPORT_HEADER_LEN, NONCE_LEN);
+    fn transport_header_is_index_plus_nonce() {
+        // Заголовок = индекс сессии + nonce. Nonce остаётся 12 байт,
+        // индекс лёг рядом и покрывается тегом как associated data.
+        assert_eq!(TRANSPORT_HEADER_LEN, SESSION_IDX_LEN + NONCE_LEN);
+        assert_eq!(SESSION_IDX_LEN, 4, "u32 little-endian, как в WireGuard");
     }
 
     #[test]
