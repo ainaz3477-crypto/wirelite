@@ -156,7 +156,9 @@ impl ValueRange {
             }
             // Отброшено: перемешиваем и пробуем снова. Второй круг
             // хватает всегда, потому что count ≤ 2^32.
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
         }
     }
 }
@@ -197,7 +199,10 @@ mod tests {
     #[test]
     fn parse_rejects_garbage() {
         assert_eq!(ValueRange::parse("abc").unwrap_err(), RangeError::BadFormat);
-        assert_eq!(ValueRange::parse("100-abc").unwrap_err(), RangeError::BadFormat);
+        assert_eq!(
+            ValueRange::parse("100-abc").unwrap_err(),
+            RangeError::BadFormat
+        );
         assert_eq!(ValueRange::parse("").unwrap_err(), RangeError::BadFormat);
     }
 
@@ -213,7 +218,10 @@ mod tests {
             );
         }
         // Перевёрнутый диапазон — единственный случай Inverted.
-        assert_eq!(ValueRange::parse("200-100").unwrap_err(), RangeError::Inverted);
+        assert_eq!(
+            ValueRange::parse("200-100").unwrap_err(),
+            RangeError::Inverted
+        );
     }
 
     #[test]

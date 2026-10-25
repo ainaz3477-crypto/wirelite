@@ -261,21 +261,22 @@ impl Config {
                             .collect::<Result<Vec<_>, _>>()?
                     }
                     "MTU" => {
-                        let mtu: u16 =
-                            v.parse().map_err(|_| ConfigError::BadValue("MTU"))?;
+                        let mtu: u16 = v.parse().map_err(|_| ConfigError::BadValue("MTU"))?;
                         if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
                             return Err(ConfigError::BadValue("MTU"));
                         }
                         cfg.mtu = mtu;
                     }
                     "ListenPort" => {
-                        cfg.listen_port = v.parse().map_err(|_| ConfigError::BadValue("ListenPort"))?
+                        cfg.listen_port =
+                            v.parse().map_err(|_| ConfigError::BadValue("ListenPort"))?
                     }
                     "Padding" => cfg.padding = parse_bool(v)?,
                     "JunkEnabled" => cfg.junk_enabled = parse_bool(v)?,
                     "RekeyHardness" => {
-                        cfg.rekey_hardness =
-                            v.parse().map_err(|_| ConfigError::BadValue("RekeyHardness"))?
+                        cfg.rekey_hardness = v
+                            .parse()
+                            .map_err(|_| ConfigError::BadValue("RekeyHardness"))?
                     }
                     // Неизвестные ключи Interface (Address, DNS, Table,
                     // PostUp/Down из ROADMAP §5) пока пропускаем, чтобы
@@ -371,10 +372,7 @@ pub fn generate_keys() -> (KeyB64, KeyB64) {
     use base64::Engine;
     let enc = base64::engine::general_purpose::STANDARD;
     let (secret, public) = generate_keypair();
-    (
-        enc.encode(secret.to_bytes()),
-        enc.encode(public),
-    )
+    (enc.encode(secret.to_bytes()), enc.encode(public))
 }
 
 #[cfg(test)]
@@ -440,7 +438,10 @@ mod tests {
         let (sk, pk) = generate_keys();
         let text = format!("[Interface]\nPrivateKey = {sk}\n");
         let (cfg, _) = Config::parse(&text).unwrap();
-        assert_eq!(base64::engine::general_purpose::STANDARD.encode(cfg.public_key), pk);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(cfg.public_key),
+            pk
+        );
     }
 
     #[test]
@@ -501,9 +502,7 @@ mod tests {
         // парсер его игнорировал: после «сохранить и перечитать» адрес
         // менялся на другой.
         let (sk, _) = generate_keys();
-        let text = format!(
-            "[Interface]\nPrivateKey = {sk}\nAddress = 10.66.66.1/24, fd00::1/64\n"
-        );
+        let text = format!("[Interface]\nPrivateKey = {sk}\nAddress = 10.66.66.1/24, fd00::1/64\n");
         let (cfg, _) = Config::parse(&text).unwrap();
         assert_eq!(cfg.address.len(), 2);
 
@@ -539,10 +538,7 @@ mod tests {
     #[test]
     fn bad_base64_key_is_rejected() {
         let text = "[Interface]\nPrivateKey = not-base64!!\n";
-        assert_eq!(
-            Config::parse(text).unwrap_err(),
-            ConfigError::BadKey
-        );
+        assert_eq!(Config::parse(text).unwrap_err(), ConfigError::BadKey);
     }
 
     #[test]
@@ -555,7 +551,12 @@ mod tests {
     #[test]
     fn boolean_fields_parse_both_spellings() {
         let (sk, _) = generate_keys();
-        for (text, expected) in [("true", true), ("false", false), ("yes", true), ("no", false)] {
+        for (text, expected) in [
+            ("true", true),
+            ("false", false),
+            ("yes", true),
+            ("no", false),
+        ] {
             let cfg_text = format!("[Interface]\nPrivateKey = {sk}\nPadding = {text}\n");
             let (cfg, _) = Config::parse(&cfg_text).unwrap();
             assert_eq!(cfg.padding, expected, "Padding = {text}");
@@ -566,7 +567,10 @@ mod tests {
     fn bad_boolean_is_rejected() {
         let (sk, _) = generate_keys();
         let text = format!("[Interface]\nPrivateKey = {sk}\nPadding = maybe\n");
-        assert_eq!(Config::parse(&text).unwrap_err(), ConfigError::BadValue("bool"));
+        assert_eq!(
+            Config::parse(&text).unwrap_err(),
+            ConfigError::BadValue("bool")
+        );
     }
 
     #[test]

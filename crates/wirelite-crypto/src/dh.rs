@@ -40,7 +40,9 @@ pub fn generate_keypair() -> (StaticSecret, [u8; PUBLIC_KEY_LEN]) {
 /// прогнать через hash: «голый» DH-вывод содержит слабые биты
 /// в старших байтах при известном публичном ключе одной из сторон.
 pub fn x25519(secret: &StaticSecret, peer_public: &[u8; PUBLIC_KEY_LEN]) -> [u8; SHARED_KEY_LEN] {
-    secret.diffie_hellman(&PublicKey::from(*peer_public)).to_bytes()
+    secret
+        .diffie_hellman(&PublicKey::from(*peer_public))
+        .to_bytes()
 }
 
 /// Кэшированный статический DH — ключевая оптимизация `docs/DESIGN.md` §3.2.
@@ -95,8 +97,7 @@ impl OsRng {
     /// и крейты без этой зависимости (например, `wirelite-session`)
     /// не смогли бы звать генератор без нового графа зависимостей.
     pub fn fill(dest: &mut [u8]) {
-        getrandom::getrandom(dest)
-            .expect("OS CSPRNG must not fail; failure is unrecoverable");
+        getrandom::getrandom(dest).expect("OS CSPRNG must not fail; failure is unrecoverable");
     }
 }
 
@@ -114,8 +115,7 @@ impl RngCore for OsRng {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        getrandom::getrandom(dest)
-            .expect("OS CSPRNG must not fail; failure is unrecoverable");
+        getrandom::getrandom(dest).expect("OS CSPRNG must not fail; failure is unrecoverable");
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
@@ -180,7 +180,10 @@ mod tests {
         let (_, pk_c) = generate_keypair();
 
         let cache = StaticDhCache::new(&sk_a, pk_b);
-        assert!(!cache.matches(&pk_c), "cache must not serve a different peer");
+        assert!(
+            !cache.matches(&pk_c),
+            "cache must not serve a different peer"
+        );
     }
 
     #[test]

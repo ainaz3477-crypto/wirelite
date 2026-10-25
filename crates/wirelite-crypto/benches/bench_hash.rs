@@ -58,9 +58,7 @@ fn bench_kdf(c: &mut Criterion) {
     });
 
     // Rekey без DH — ключевая оптимизация design §3.3.
-    group.bench_function("derive_rekey", |b| {
-        b.iter(|| derive_rekey(&ikm, 7))
-    });
+    group.bench_function("derive_rekey", |b| b.iter(|| derive_rekey(&ikm, 7)));
 
     group.finish();
 }

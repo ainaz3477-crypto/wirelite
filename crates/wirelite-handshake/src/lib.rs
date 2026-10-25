@@ -118,7 +118,10 @@ impl std::error::Error for HandshakeError {}
 /// проверяется до любых DH — атакующий не может заставить нас считать
 /// X25519, послав мусор с неверным mac1.
 fn mac1(peer_static_public: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-    let key = blake2s(b"", &[blake2s(b"", peer_static_public).as_slice(), LABEL_MAC1].concat());
+    let key = blake2s(
+        b"",
+        &[blake2s(b"", peer_static_public).as_slice(), LABEL_MAC1].concat(),
+    );
     let full = blake2s(&key, msg);
     let mut mac = [0u8; 16];
     mac.copy_from_slice(&full[..16]);
@@ -159,11 +162,7 @@ fn seal_hs(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
 }
 
 /// Обратная операция. Возвращает открытый текст или [`HandshakeError::AuthFailed`].
-fn open_hs<'a>(
-    key: &[u8; KEY_LEN],
-    aad: &[u8],
-    ciphertext: &'a [u8],
-) -> Result<Vec<u8>, HandshakeError> {
+fn open_hs(key: &[u8; KEY_LEN], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, HandshakeError> {
     let aead = <wirelite_crypto::aead::ChaCha20Poly1305 as KeyInit>::new(&Key::from_bytes(key));
     let mut buf = ciphertext.to_vec();
     let nonce = Nonce::from_bytes(&[0u8; 12]);
@@ -246,7 +245,6 @@ pub struct Initiator {
     c: [u8; HASH_LEN],
     h: [u8; HASH_LEN],
     e_secret: Option<StaticSecret>,
-    e_public: [u8; 32],
 }
 
 impl Zeroize for Initiator {
@@ -255,7 +253,6 @@ impl Zeroize for Initiator {
         // dalek 2.x затирается при drop, поэтому просто роняем Option.
         // Статический ключ не трогаем — он долговременный.
         self.e_secret = None;
-        self.e_public = [0u8; 32];
         self.c = [0u8; HASH_LEN];
         self.h = [0u8; HASH_LEN];
     }
@@ -288,7 +285,6 @@ impl Initiator {
             c,
             h,
             e_secret: None,
-            e_public: [0u8; 32],
         }
     }
 
@@ -302,13 +298,16 @@ impl Initiator {
 
         let (e_secret, e_public) = dh::generate_keypair();
         self.e_secret = Some(e_secret);
-        self.e_public = e_public;
 
         // Шаг 2: h = H(h || e.pub)
         mix_h(&mut self.h, &e_public);
 
         // Шаг 3: k1 из DH(e, S_r)
-        let k1 = kdf32(&self.c, &dh::x25519(self.e_secret.as_ref().unwrap(), &self.responder_public), INFO_INIT_STATIC);
+        let k1 = kdf32(
+            &self.c,
+            &dh::x25519(self.e_secret.as_ref().unwrap(), &self.responder_public),
+            INFO_INIT_STATIC,
+        );
 
         // Шаг 4: шифруем статический ключ + предложение примитива
         let mut plaintext = [0u8; 33];
@@ -564,11 +563,7 @@ impl Responder {
         mix_h(&mut h, &e_r_public);
 
         // c = HKDF(c, DH(e_r, e_i))
-        let c_new = kdf32(
-            &c,
-            &dh::x25519(&e_r_secret, &e_i_public),
-            INFO_RESP_CHAIN,
-        );
+        let c_new = kdf32(&c, &dh::x25519(&e_r_secret, &e_i_public), INFO_RESP_CHAIN);
         let c = c_new;
 
         // k3 = DH(e_r, S_i) — доказательство владения статическим ключом
@@ -718,7 +713,10 @@ mod tests {
         // Байт типа tamperим отдельно: до mac1 формат отвергается.
         let mut broken = msg.clone();
         broken[0] = 9;
-        assert_eq!(resp.accept_init(&broken).unwrap_err(), HandshakeError::BadFormat);
+        assert_eq!(
+            resp.accept_init(&broken).unwrap_err(),
+            HandshakeError::BadFormat
+        );
     }
 
     #[test]
@@ -751,7 +749,10 @@ mod tests {
             AeadKind::ChaCha20Poly1305,
         );
         let msg_old = init_old.create_init(400).unwrap();
-        assert_eq!(resp.accept_init(&msg_old).unwrap_err(), HandshakeError::Replay);
+        assert_eq!(
+            resp.accept_init(&msg_old).unwrap_err(),
+            HandshakeError::Replay
+        );
 
         // Строго больший — принимается.
         let mut init_new = Initiator::new(
@@ -775,7 +776,10 @@ mod tests {
         let mut init = Initiator::new(i_static, stranger_public, 1, AeadKind::ChaCha20Poly1305);
         let msg = init.create_init(1).unwrap();
         let mut resp = Responder::new(r_static);
-        assert_eq!(resp.accept_init(&msg).unwrap_err(), HandshakeError::Mac1Failed);
+        assert_eq!(
+            resp.accept_init(&msg).unwrap_err(),
+            HandshakeError::Mac1Failed
+        );
     }
 
     #[test]
@@ -845,5 +849,4 @@ mod tests {
         let (_, rk) = resp.create_response(pending, 2).unwrap();
         assert_eq!(rk.aead, AeadKind::Aes256Gcm);
     }
-
 }

@@ -97,8 +97,7 @@ fn spawn_server(
                         Policy::UnderLoad if msg.len() == wirelite_handshake::INIT_LEN => {
                             // Под нагрузкой Init без mac2 не доходит до
                             // криптографии: CookieReply и никакого DH.
-                            let sender_idx =
-                                u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+                            let sender_idx = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
                             let reply = checker
                                 .create_reply(msg, sender_idx, &src)
                                 .expect("cookie reply");
@@ -106,16 +105,15 @@ fn spawn_server(
                             sock.send_to(&reply, src).expect("send cookie reply");
                             continue;
                         }
-                        Policy::UnderLoad => {
-                            responder
-                                .accept_init_checked(msg, &checker, &src)
-                                .expect("Init с mac2 обязан пройти проверку")
-                        }
+                        Policy::UnderLoad => responder
+                            .accept_init_checked(msg, &checker, &src)
+                            .expect("Init с mac2 обязан пройти проверку"),
                         _ => responder.accept_init(msg).expect("Init обязан разобраться"),
                     };
                     let local_idx = 0x2000;
-                    let (resp_msg, _keys) =
-                        responder.create_response(pending, local_idx).expect("response");
+                    let (resp_msg, _keys) = responder
+                        .create_response(pending, local_idx)
+                        .expect("response");
                     stats.responses.fetch_add(1, Ordering::Relaxed);
                     sock.send_to(&resp_msg, src).expect("send response");
                 }
@@ -129,7 +127,14 @@ fn spawn_server(
 fn mk_client(r_public: [u8; 32]) -> (InitiatorDriver, UdpSocket) {
     let (i_static, _) = generate_keypair();
     let timers = SessionTimers::from_seed(&[0x77u8; 32]);
-    let driver = InitiatorDriver::new(i_static, r_public, 0x1000, AeadKind::ChaCha20Poly1305, timers, 100);
+    let driver = InitiatorDriver::new(
+        i_static,
+        r_public,
+        0x1000,
+        AeadKind::ChaCha20Poly1305,
+        timers,
+        100,
+    );
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
@@ -150,7 +155,12 @@ fn happy_path_over_udp() {
         cookie_replies: AtomicUsize::new(0),
         responses: AtomicUsize::new(0),
     });
-    let handle = spawn_server(server.try_clone().unwrap(), r_static, Policy::Normal, Arc::clone(&stats));
+    let handle = spawn_server(
+        server.try_clone().unwrap(),
+        r_static,
+        Policy::Normal,
+        Arc::clone(&stats),
+    );
 
     let (mut driver, client) = mk_client(r_public);
     let addr = server_addr(&server);
@@ -225,24 +235,21 @@ fn lost_init_is_retried_and_handshake_completes() {
     let retry = timers.handshake_retry_ms as u64;
     let mut buf = [0u8; 2048];
     let mut now = clock.ms();
-    let mut keys = None;
-    loop {
+    let _keys = loop {
         now += retry;
         match driver.on_timeout(now).unwrap() {
             Some(reinit) => {
                 client.send_to(&reinit, addr).unwrap();
                 if let Ok((n, _)) = client.recv_from(&mut buf) {
                     if buf[0] == 2 {
-                        keys = Some(driver.handle_response(&buf[..n], now).unwrap());
-                        break;
+                        break driver.handle_response(&buf[..n], now).unwrap();
                     }
                 }
             }
             None => panic!("драйвер сдался раньше, чем ретрансляция дошла"),
         }
         assert!(driver.state() == DriverState::InitSent);
-    }
-    let _keys = keys.unwrap();
+    };
     assert_eq!(driver.state(), DriverState::Established);
     assert!(
         stats.inits.load(Ordering::Relaxed) >= 2,
@@ -284,8 +291,7 @@ fn under_load_server_demands_cookie() {
     assert_eq!(buf[0], 3, "под нагрузкой первым приходит CookieReply");
     assert_eq!(stats.cookie_replies.load(Ordering::Relaxed), 1);
     assert!(
-        stats.inits.load(Ordering::Relaxed) == 1
-            && stats.responses.load(Ordering::Relaxed) == 0,
+        stats.inits.load(Ordering::Relaxed) == 1 && stats.responses.load(Ordering::Relaxed) == 0,
         "до DH дело не дошло"
     );
 
@@ -303,10 +309,12 @@ fn under_load_server_demands_cookie() {
     let (n, _) = client
         .recv_from(&mut buf)
         .expect("Response обязан прийти на клиентский сокет");
-    assert_eq!(buf[0], 2, "Init с mac2 дошёл до криптографии и получил Response");
+    assert_eq!(
+        buf[0], 2,
+        "Init с mac2 дошёл до криптографии и получил Response"
+    );
     let keys = driver.handle_response(&buf[..n], now).unwrap();
     assert_eq!(driver.state(), DriverState::Established);
     assert_eq!(keys.peer_idx, 0x2000);
     handle.join().unwrap();
 }
-

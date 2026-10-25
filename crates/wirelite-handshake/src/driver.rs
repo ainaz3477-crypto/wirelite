@@ -29,7 +29,7 @@ use wirelite_crypto::aead::AeadKind;
 use wirelite_crypto::dh::StaticSecret;
 
 use crate::cookie::CookieGenerator;
-use crate::{HandshakeError, Initiator, MAC2_LEN, TransportKeys};
+use crate::{HandshakeError, Initiator, TransportKeys, MAC2_LEN};
 
 /// Сколько наносекунд добавляется к timestamp за каждую попытку.
 const TS_STEP_NANOS: u64 = 1_000_000;
@@ -149,7 +149,11 @@ impl InitiatorDriver {
     }
 
     /// Принимает Response, переводит в Established.
-    pub fn handle_response(&mut self, msg: &[u8], now_ms: u64) -> Result<TransportKeys, HandshakeError> {
+    pub fn handle_response(
+        &mut self,
+        msg: &[u8],
+        now_ms: u64,
+    ) -> Result<TransportKeys, HandshakeError> {
         if self.state != DriverState::InitSent {
             return Err(HandshakeError::WrongState);
         }
@@ -204,7 +208,7 @@ impl InitiatorDriver {
 
         // Повтор с полученным cookie уходит с mac2.
         if self.cookie.has_cookie() {
-            let mac2 = self.cookie.mac2_for(&mut msg)?;
+            let mac2 = self.cookie.mac2_for(&msg)?;
             msg.extend_from_slice(&mac2);
         }
 
@@ -216,12 +220,6 @@ impl InitiatorDriver {
         self.last_ms = now_ms;
         self.state = DriverState::InitSent;
         Ok(msg)
-    }
-}
-
-impl Drop for InitiatorDriver {
-    fn drop(&mut self) {
-        // Initiator затирает эфемерные состояния сам.
     }
 }
 
@@ -237,7 +235,14 @@ mod tests {
         let (i_static, _) = generate_keypair();
         let timers = SessionTimers::from_seed(&[7u8; 32]);
         (
-            InitiatorDriver::new(i_static, r_public, 0x1000, AeadKind::ChaCha20Poly1305, timers, 100),
+            InitiatorDriver::new(
+                i_static,
+                r_public,
+                0x1000,
+                AeadKind::ChaCha20Poly1305,
+                timers,
+                100,
+            ),
             r_static,
         )
     }
@@ -255,8 +260,15 @@ mod tests {
 
         // После интервала — повторный Init, другой эпхемерал.
         let retry_ms = SessionTimers::from_seed(&[7u8; 32]).handshake_retry_ms as u64;
-        let init2 = d.on_timeout(100 + retry_ms).unwrap().expect("повтор обязан прийти");
-        assert_ne!(&init1[..], &init2[..], "повтор обязан нести свежую эфемерку");
+        let init2 = d
+            .on_timeout(100 + retry_ms)
+            .unwrap()
+            .expect("повтор обязан прийти");
+        assert_ne!(
+            &init1[..],
+            &init2[..],
+            "повтор обязан нести свежую эфемерку"
+        );
         assert_eq!(d.state(), DriverState::InitSent);
 
         // Ответчик принимает повтор: у него свежий timestamp и свежая
@@ -279,7 +291,11 @@ mod tests {
         d.start(0).unwrap();
         assert!(d.on_timeout(retry).unwrap().is_some(), "попытка 2");
         assert!(d.on_timeout(2 * retry).unwrap().is_some(), "попытка 3");
-        assert_eq!(d.on_timeout(3 * retry).unwrap(), None, "попытка 4 не выйдет за бюджет");
+        assert_eq!(
+            d.on_timeout(3 * retry).unwrap(),
+            None,
+            "попытка 4 не выйдет за бюджет"
+        );
         assert_eq!(d.state(), DriverState::Expired);
     }
 

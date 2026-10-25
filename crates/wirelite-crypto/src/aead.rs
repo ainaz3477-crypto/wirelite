@@ -192,12 +192,7 @@ impl Aead for ChaCha20Poly1305 {
         tag.copy_from_slice(&buf[split..]);
         let tag = chacha20poly1305::Tag::from(tag);
         self.0
-            .decrypt_in_place_detached(
-                nonce.as_bytes().into(),
-                aad,
-                &mut buf[..split],
-                &tag,
-            )
+            .decrypt_in_place_detached(nonce.as_bytes().into(), aad, &mut buf[..split], &tag)
             .map_err(|_| AeadError::AuthFailed)?;
         // `*_detached` не трогает хвост буфера: тег остаётся в нём.
         // Отрезаем, иначе вызывающий получит мусор после пейлоада.
@@ -421,7 +416,8 @@ mod tests {
         let kind = default_aead();
         #[cfg(target_arch = "x86_64")]
         {
-            let hw = std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq");
+            let hw =
+                std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq");
             assert_eq!(
                 kind == AeadKind::Aes256Gcm,
                 hw,

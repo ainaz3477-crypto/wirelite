@@ -21,7 +21,7 @@
 
 use std::net::SocketAddr;
 
-use wirelite_crypto::aead::{Aead, AeadKind, Key, KeyInit, Nonce, default_aead};
+use wirelite_crypto::aead::{default_aead, Aead, AeadKind, Key, KeyInit, Nonce};
 use wirelite_crypto::{
     KEY_LEN, MAX_AEAD_PAYLOAD, MAX_PACKET_SIZE, SESSION_IDX_LEN, TAG_LEN, TRANSPORT_HEADER_LEN,
 };
@@ -391,6 +391,12 @@ impl Session {
 
     /// То же, но с явным AEAD. Нужен тестам и бенчам, чтобы гонять
     /// оба примитива на одной машине независимо от CPUID.
+    ///
+    /// Восемь аргументов — сознательно: это конструктор криптосессии,
+    /// и каждый параметр самостоятелен. Свёртка в конфиг-структуру
+    /// спрятала бы порядок вывода ключей и солей, который здесь виден
+    /// явно — см. пример `relay` и его комментарий о разведении ключей.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_aead(
         sending: &[u8; KEY_LEN],
         receiving: &[u8; KEY_LEN],
@@ -441,7 +447,11 @@ impl Session {
     ///   длиннее MTU и разваливался на фрагменты: 12 + 1490 + 16 = 1518
     ///   при потолке 1500. Проверка обязана быть здесь, а не у вызывающего.
     /// - [`SealError::CounterExhausted`] — счётчик исчерпан, нужен rekey.
-    pub fn seal_into(&mut self, payload: &[u8], batch: &mut BatchBuffer) -> Result<usize, SealError> {
+    pub fn seal_into(
+        &mut self,
+        payload: &[u8],
+        batch: &mut BatchBuffer,
+    ) -> Result<usize, SealError> {
         if payload.len() > MAX_AEAD_PAYLOAD {
             return Err(SealError::PayloadTooLarge {
                 len: payload.len(),
@@ -595,14 +605,15 @@ impl Session {
     /// let _ = s.open(buf);
     /// # }
     /// ```
-    pub fn open<'a>(
-        &mut self,
-        buf: &'a mut Vec<u8>,
-    ) -> Result<(u32, &'a [u8]), SealError> {
+    pub fn open<'a>(&mut self, buf: &'a mut Vec<u8>) -> Result<(u32, &'a [u8]), SealError> {
         let result = match self.aead {
             AeadKind::ChaCha20Poly1305 => {
                 use wirelite_crypto::aead::ChaCha20Poly1305;
-                open_packet(&ChaCha20Poly1305::new(&self.receiving), buf, &mut self.scratch)
+                open_packet(
+                    &ChaCha20Poly1305::new(&self.receiving),
+                    buf,
+                    &mut self.scratch,
+                )
             }
             AeadKind::Aes256Gcm => {
                 use wirelite_crypto::aead::Aes256Gcm;
@@ -744,14 +755,6 @@ impl PeerTable {
             .map(|e| e.endpoint)
     }
 
-    /// Доступ к сессии пира — например, чтобы зашифровать ответ.
-    pub fn session_mut(&mut self, local_idx: u32) -> Option<&mut Session> {
-        self.peers
-            .iter_mut()
-            .find(|e| e.local_idx == local_idx)
-            .map(|e| &mut e.session)
-    }
-
     /// Сколько пиров в таблице.
     pub fn len(&self) -> usize {
         self.peers.len()
@@ -850,11 +853,7 @@ mod tests {
         assert_eq!(batch.len(), 2);
         batch.flush();
         assert!(batch.is_empty());
-        assert_eq!(
-            batch.take_slot(50),
-            0,
-            "slots must be reusable after flush"
-        );
+        assert_eq!(batch.take_slot(50), 0, "slots must be reusable after flush");
     }
 
     #[test]
@@ -888,7 +887,8 @@ mod tests {
         let mut packets = Vec::new();
         for i in 0..5 {
             let mut batch = BatchBuffer::default();
-            tx.seal_into(format!("packet {i}").as_bytes(), &mut batch).unwrap();
+            tx.seal_into(format!("packet {i}").as_bytes(), &mut batch)
+                .unwrap();
             packets.push(batch.ready()[0].clone());
         }
         // Порядок произвольный: сессия поднимается с первого принятого
@@ -1091,7 +1091,11 @@ mod tests {
             rx.open(&mut good).is_ok(),
             "настоящий пакет обязан пройти после отказа подделки"
         );
-        assert_eq!(rx.recv_max(), 0, "окно не должно было сдвинуться на подделке");
+        assert_eq!(
+            rx.recv_max(),
+            0,
+            "окно не должно было сдвинуться на подделке"
+        );
     }
 
     #[test]
@@ -1106,7 +1110,10 @@ mod tests {
         tx.seal_into(b"c", &mut batch).unwrap();
         let third = batch.ready()[2].clone();
         // Счётчик — байты 4..8 заголовка, за индексом сессии.
-        assert_eq!(u32::from_le_bytes([third[4], third[5], third[6], third[7]]), 2);
+        assert_eq!(
+            u32::from_le_bytes([third[4], third[5], third[6], third[7]]),
+            2
+        );
 
         // Первым приходит пакет со счётчиком 2 — он и задаёт recv_max.
         let mut p = third.clone();
@@ -1143,7 +1150,8 @@ mod tests {
         // который возвращается в пул, то переживут проверку.
         let (mut tx, mut rx) = session_pair(17);
         let mut batch = BatchBuffer::default();
-        tx.seal_into(b"super secret payload that must not survive", &mut batch).unwrap();
+        tx.seal_into(b"super secret payload that must not survive", &mut batch)
+            .unwrap();
         let mut wire = batch.ready()[0].clone();
         let n = wire.len();
         wire[n - 20] ^= 0xff; // портим шифротекст, тег не сойдётся
@@ -1222,10 +1230,18 @@ mod tests {
         let salt = [7u8; 8];
         let mut tx = Session::new(&key, &key, salt, [7u8; 32], false, 1440, ids);
         // Ключи и соль одинаковые — отличается только индекс.
-        let mut stranger = Session::new(&key, &key, salt, [7u8; 32], false, 1440, SessionIds {
-            local: 300,
-            peer: 400,
-        });
+        let mut stranger = Session::new(
+            &key,
+            &key,
+            salt,
+            [7u8; 32],
+            false,
+            1440,
+            SessionIds {
+                local: 300,
+                peer: 400,
+            },
+        );
 
         let mut batch = BatchBuffer::default();
         tx.seal_into(b"who is this", &mut batch).unwrap();
@@ -1302,7 +1318,10 @@ mod tests {
         );
 
         assert_eq!(table.len(), 1);
-        assert_eq!(table.endpoint(ids.local), Some("10.0.0.1:1111".parse().unwrap()));
+        assert_eq!(
+            table.endpoint(ids.local),
+            Some("10.0.0.1:1111".parse().unwrap())
+        );
     }
 
     #[test]

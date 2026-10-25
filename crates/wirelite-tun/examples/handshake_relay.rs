@@ -75,20 +75,16 @@ struct Counters {
     bytes: AtomicU64,
 }
 
-/// Статический ключ из hex или случайный (печатается).
-fn load_secret(hex: Option<&str>) -> Result<StaticSecret, String> {
-    match hex {
-        Some(h) => {
-            let v = from_hex(h)?;
-            if v.len() != 32 {
-                return Err(format!("--secret: 32 байта (64 hex), получили {}", v.len()));
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&v);
-            Ok(StaticSecret::from(arr))
-        }
-        None => Ok(generate_keypair().0),
+/// Статический ключ из hex. Случайный ключ генерирует вызывающий:
+/// путь один — `load_secret(h).unwrap_or_else(|_| generate_keypair().0)`.
+fn load_secret(hex: &str) -> Result<StaticSecret, String> {
+    let v = from_hex(hex)?;
+    if v.len() != 32 {
+        return Err(format!("--secret: 32 байта (64 hex), получили {}", v.len()));
     }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&v);
+    Ok(StaticSecret::from(arr))
 }
 
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -98,7 +94,9 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("не hex: {:?}", &s[i..i + 2])))
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("не hex: {:?}", &s[i..i + 2]))
+        })
         .collect()
 }
 
@@ -135,34 +133,39 @@ fn client_handshake(
     let init = driver
         .start(now_ms(start))
         .map_err(|e| format!("start: {e}"))?;
-    socket.send_to(&init, server).map_err(|e| format!("UDP send: {e}"))?;
+    socket
+        .send_to(&init, server)
+        .map_err(|e| format!("UDP send: {e}"))?;
 
     loop {
         match socket.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == server.ip() => {
-                match buf[0] {
-                    wirelite_handshake::MSG_TYPE_RESPONSE => {
-                        let keys = driver
-                            .handle_response(&buf[..n], now_ms(start))
-                            .map_err(|e| format!("Response отвергнут: {e}"))?;
-                        if verbose {
-                            println!("[hs] Established: индексы {:#x}/{:#x}, AEAD {}", keys.local_idx, keys.peer_idx, keys.aead.name());
-                        }
-                        return Ok(keys);
+            Ok((n, from)) if from.ip() == server.ip() => match buf[0] {
+                wirelite_handshake::MSG_TYPE_RESPONSE => {
+                    let keys = driver
+                        .handle_response(&buf[..n], now_ms(start))
+                        .map_err(|e| format!("Response отвергнут: {e}"))?;
+                    if verbose {
+                        println!(
+                            "[hs] Established: индексы {:#x}/{:#x}, AEAD {}",
+                            keys.local_idx,
+                            keys.peer_idx,
+                            keys.aead.name()
+                        );
                     }
-                    3 => {
-                        driver
-                            .on_cookie_reply(&buf[..n])
-                            .map_err(|e| format!("CookieReply: {e}"))?;
-                        if verbose {
-                            println!("[hs] CookieReply принят, повтор с mac2");
-                        }
-                    }
-                    other => {
-                        return Err(format!("неожиданный тип сообщения {other} от {from}"));
+                    return Ok(keys);
+                }
+                3 => {
+                    driver
+                        .on_cookie_reply(&buf[..n])
+                        .map_err(|e| format!("CookieReply: {e}"))?;
+                    if verbose {
+                        println!("[hs] CookieReply принят, повтор с mac2");
                     }
                 }
-            }
+                other => {
+                    return Err(format!("неожиданный тип сообщения {other} от {from}"));
+                }
+            },
             Ok((_, _)) => continue, // чужой источник — фон
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -175,7 +178,9 @@ fn client_handshake(
 
         match driver.on_timeout(now_ms(start)) {
             Ok(Some(reinit)) => {
-                socket.send_to(&reinit, server).map_err(|e| format!("UDP send: {e}"))?;
+                socket
+                    .send_to(&reinit, server)
+                    .map_err(|e| format!("UDP send: {e}"))?;
                 if verbose {
                     println!("[hs] ретрансляция Init ({} байт)", reinit.len());
                 }
@@ -202,7 +207,9 @@ fn server_handshake(
     let mut buf = vec![0u8; 1024];
 
     loop {
-        let (n, from) = socket.recv_from(&mut buf).map_err(|e| format!("UDP recv: {e}"))?;
+        let (n, from) = socket
+            .recv_from(&mut buf)
+            .map_err(|e| format!("UDP recv: {e}"))?;
         if buf[0] != wirelite_handshake::MSG_TYPE_INIT {
             counters_note_junk(verbose, n, from);
             continue;
@@ -214,7 +221,9 @@ fn server_handshake(
             let reply = checker
                 .create_reply(&buf[..n], sender_idx, &from)
                 .map_err(|e| format!("cookie reply: {e}"))?;
-            socket.send_to(&reply, from).map_err(|e| format!("UDP send: {e}"))?;
+            socket
+                .send_to(&reply, from)
+                .map_err(|e| format!("UDP send: {e}"))?;
             if verbose {
                 println!("[hs] Init без mac2 от {from}: отправлен CookieReply");
             }
@@ -249,9 +258,14 @@ fn server_handshake(
         let (resp_msg, keys) = responder
             .create_response(pending, local_idx)
             .map_err(|e| format!("response: {e}"))?;
-        socket.send_to(&resp_msg, from).map_err(|e| format!("UDP send: {e}"))?;
+        socket
+            .send_to(&resp_msg, from)
+            .map_err(|e| format!("UDP send: {e}"))?;
         if verbose {
-            println!("[hs] Response отправлен {from}: индексы {:#x}/{:#x}", keys.local_idx, keys.peer_idx);
+            println!(
+                "[hs] Response отправлен {from}: индексы {:#x}/{:#x}",
+                keys.local_idx, keys.peer_idx
+            );
         }
         return Ok((keys, from));
     }
@@ -264,6 +278,9 @@ fn counters_note_junk(verbose: bool, n: usize, from: SocketAddr) {
 }
 
 /// Читает TUN, шифрует, отправляет; в простое шлёт keepalive.
+// Восемь аргументов — потоковая накачка, каждый параметр свой источник
+// (устройство, сокет, адрес, сессия, флаги, счётчики); пример, не API.
+#[allow(clippy::too_many_arguments)]
 fn pump_out(
     tun: &TunDevice,
     socket: &UdpSocket,
@@ -402,6 +419,8 @@ fn pump_in(
 }
 
 /// Общий датапайн после хендшейка: обе роли делают одно и то же.
+// Аргументы — полный контекст датапайна; пример, не библиотечный API.
+#[allow(clippy::too_many_arguments)]
 fn run_data_plane(
     tun: Arc<TunDevice>,
     socket: Arc<UdpSocket>,
@@ -411,6 +430,7 @@ fn run_data_plane(
     stop: Arc<AtomicBool>,
     verbose: bool,
     keepalive_ms: u32,
+    padding: bool,
 ) -> Result<(), String> {
     // Две сессии, как в `relay`: у каждой свой счётчик и окно.
     // tx шифрует своим ключом отправки, rx расшифровывает ключом приёма.
@@ -428,7 +448,7 @@ fn run_data_plane(
         &keys.sending,
         keys.sending_salt,
         seed,
-        false,
+        padding,
         TUNNEL_MTU,
         keys.aead,
         ids,
@@ -438,7 +458,7 @@ fn run_data_plane(
         &keys.receiving,
         keys.receiving_salt,
         seed,
-        false,
+        padding,
         TUNNEL_MTU,
         keys.aead,
         ids,
@@ -505,7 +525,9 @@ fn main() {
         eprintln!("  handshake_relay client <server-addr:port> --server-key <hex64> [флаги]");
         eprintln!();
         eprintln!("флаги:");
-        eprintln!("  --secret <hex64>     статический приватный ключ (иначе случайный, печатается)");
+        eprintln!(
+            "  --secret <hex64>     статический приватный ключ (иначе случайный, печатается)"
+        );
         eprintln!("  --server-key <hex64> публичный ключ сервера (только клиент, обязателен)");
         eprintln!("  --under-load         сервер: требовать mac2, без него CookieReply");
         eprintln!("  --pad                padding по size-классам");
@@ -520,10 +542,10 @@ fn main() {
     let target = args[2].clone();
     let verbose = args.iter().any(|a| a == "--verbose");
     let under_load = args.iter().any(|a| a == "--under-load");
-    let _padding = args.iter().any(|a| a == "--pad"); // padding включается в Session позже
+    let padding = args.iter().any(|a| a == "--pad");
 
     let secret = match flag_value(&args, "--secret") {
-        Some(h) => match load_secret(Some(h)) {
+        Some(h) => match load_secret(h) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("--secret: {e}");
@@ -574,10 +596,7 @@ fn main() {
         .map_err(|e| eprintln!("write timeout: {e}"))
         .unwrap();
 
-    println!(
-        "[hs] роль {role}, публичный ключ {}",
-        hex(&my_public)
-    );
+    println!("[hs] роль {role}, публичный ключ {}", hex(&my_public));
 
     let tun = Arc::new(match TunDevice::open("") {
         Ok(t) => t,
@@ -688,6 +707,7 @@ fn main() {
         Arc::clone(&stop),
         verbose,
         keepalive_ms,
+        padding,
     ) {
         eprintln!("[ошибка] {e}");
         let _ = std::io::stdout().flush();
@@ -700,4 +720,3 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let i = args.iter().position(|a| a == name)?;
     args.get(i + 1).map(|s| s.as_str())
 }
-

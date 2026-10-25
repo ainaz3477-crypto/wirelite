@@ -152,9 +152,7 @@ fn bench_overhead(c: &mut Criterion) {
             for _ in 0..PACKETS_PER_ITER {
                 buf.clear();
                 buf.resize(size, 0);
-                let tag = c
-                    .encrypt_in_place_detached(n, &[], &mut buf)
-                    .unwrap();
+                let tag = c.encrypt_in_place_detached(n, &[], &mut buf).unwrap();
                 buf.extend_from_slice(&tag);
             }
         });

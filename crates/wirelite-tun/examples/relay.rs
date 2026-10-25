@@ -70,7 +70,7 @@ const TUNNEL_MTU: u16 = 1420;
 /// Сколько ждать данные в TUN перед повторной проверкой флагов остановки.
 ///
 /// Это КОМПРОМИСС, а не решение. Настоящее чтение должно блокироваться в ядре
-/// через poll/epoll по 	un.raw_fd(), но тогда остановка релея потребует
+/// через poll/epoll по un.raw_fd(), но тогда остановка релея потребует
 /// события в отдельном сокете либо сигнала: пока этого нет, поток спит.
 ///
 /// Цена компромисса измерима: пакет, пришедший в момент простоя, ждёт до
@@ -87,13 +87,15 @@ const UDP_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if s.len() % 2 != 0 {
-        return Err(format!("hex должен быть чётной длины, получили {}", s.len()));
+        return Err(format!(
+            "hex должен быть чётной длины, получили {}",
+            s.len()
+        ));
     }
     (0..s.len())
         .step_by(2)
         .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|_| format!("не hex: {:?}", &s[i..i + 2]))
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("не hex: {:?}", &s[i..i + 2]))
         })
         .collect()
 }
@@ -233,7 +235,8 @@ fn pump_out(
 ) -> Result<(), String> {
     let mut batch = BatchBuffer::default();
     let mut plain = vec![0u8; MAX_PACKET];
-    let mut on_wire: Vec<u8> = Vec::with_capacity(TUNNEL_MTU as usize + TAG_LEN + TRANSPORT_HEADER_LEN);
+    let mut on_wire: Vec<u8> =
+        Vec::with_capacity(TUNNEL_MTU as usize + TAG_LEN + TRANSPORT_HEADER_LEN);
 
     while !stop.load(Ordering::Relaxed) {
         let n = match tun.read_packet(&mut plain) {
@@ -474,9 +477,8 @@ fn run(psk: &[u8], cfg: Config) -> Result<(), String> {
     };
 
     let tun = Arc::new(TunDevice::open("").map_err(|e| format!("TUN: {e}"))?);
-    let socket = Arc::new(
-        UdpSocket::bind(("0.0.0.0", bind_port)).map_err(|e| format!("bind: {e}"))?,
-    );
+    let socket =
+        Arc::new(UdpSocket::bind(("0.0.0.0", bind_port)).map_err(|e| format!("bind: {e}"))?);
     socket
         .set_read_timeout(Some(UDP_READ_TIMEOUT))
         .map_err(|e| format!("read timeout: {e}"))?;

@@ -39,7 +39,7 @@ use chacha20poly1305::{
 use wirelite_crypto::hash::blake2s;
 use wirelite_crypto::OsRng;
 
-use super::{HandshakeError, INIT_MAC1_OFFSET, INIT_LEN, MAC2_LEN};
+use super::{HandshakeError, INIT_LEN, INIT_MAC1_OFFSET, MAC2_LEN};
 
 /// Домен для ключа шифрования cookie. Публичный: секрет — сам cookie.
 pub const LABEL_MAC2: &[u8] = b"wirelite-mac2-v1";
@@ -65,10 +65,7 @@ pub fn addr_bytes(a: &SocketAddr) -> Vec<u8> {
 /// Ключ шифрования cookie-ответа. Из публичных данных: секретен не
 /// ключ, а сам cookie, и связка по AAD (mac1) мешает переигрыванию.
 fn cookie_encryption_key(responder_public: &[u8; 32]) -> [u8; 32] {
-    blake2s(
-        b"",
-        &[responder_public.as_slice(), LABEL_MAC2].concat(),
-    )
+    blake2s(b"", &[responder_public.as_slice(), LABEL_MAC2].concat())
 }
 
 /// mac2: MAC(cookie, msg[..offset]).
@@ -154,16 +151,11 @@ impl CookieChecker {
         OsRng::fill(&mut nonce);
         reply.extend_from_slice(&nonce);
 
-        let cipher = XChaCha20Poly1305::new_from_slice(&cookie_encryption_key(&self.responder_public))
-            .expect("XChaCha20Poly1305 accepts 32-byte keys");
+        let cipher =
+            XChaCha20Poly1305::new_from_slice(&cookie_encryption_key(&self.responder_public))
+                .expect("XChaCha20Poly1305 accepts 32-byte keys");
         let sealed = cipher
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: &cookie,
-                    aad,
-                },
-            )
+            .encrypt((&nonce).into(), Payload { msg: &cookie, aad })
             .expect("XChaCha20Poly1305 seal cannot fail on valid input");
         reply.extend_from_slice(&sealed);
         debug_assert_eq!(reply.len(), COOKIE_REPLY_LEN);
@@ -223,18 +215,143 @@ impl CookieGenerator {
         self.cookie.is_some()
     }
 
-    /// mac2 для сообщения: MAC(cookie, msg[..len-16]).
+    /// mac2 для сообщения: MAC(cookie, msg[..mac2]).
     ///
     /// Вызывать после сборки сообщения с mac1: mac2 закрывает всё до
-    /// себя, включая mac1.
-    pub fn mac2_for(&self, msg_with_mac1: &mut Vec<u8>) -> Result<[u8; MAC2_LEN], HandshakeError> {
+    /// себя, включая mac1. Буфер не меняется — дописывает mac2 вызывающий.
+    pub fn mac2_for(&self, msg_with_mac1: &[u8]) -> Result<[u8; MAC2_LEN], HandshakeError> {
         let cookie = self.cookie.ok_or(HandshakeError::WrongState)?;
         Ok(mac2(&cookie, msg_with_mac1))
     }
 }
 
-impl Default for CookieChecker {
-    fn default() -> Self {
-        panic!("CookieChecker requires responder_public; use CookieChecker::new")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> SocketAddr {
+        format!("10.1.2.3:{port}").parse().unwrap()
+    }
+
+    /// Init-подобное сообщение: длина важна, содержание — нет.
+    fn fake_init() -> Vec<u8> {
+        vec![1u8; INIT_LEN]
+    }
+
+    #[test]
+    fn cookie_roundtrip_via_reply() {
+        // Полный цикл без сети: reply от checker расшифровывается
+        // генератором той же стороны, mac2 сходится у проверяющего.
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let checker = CookieChecker::new(r_public);
+        let mut generator = CookieGenerator::new(&r_public);
+
+        let msg = fake_init();
+        let reply = checker.create_reply(&msg, 42, &addr(1000)).unwrap();
+
+        // mac1 сообщения — AAD; генератор обязан его знать.
+        let mut mac1 = [0u8; MAC2_LEN];
+        mac1.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
+        generator.note_mac1(mac1);
+
+        assert!(!generator.has_cookie());
+        generator.consume_reply(&reply).unwrap();
+        assert!(generator.has_cookie());
+
+        // mac2 по этому cookie сходится у проверяющего для того же src.
+        let mut with_mac2 = msg.clone();
+        let m2 = generator.mac2_for(&with_mac2).unwrap();
+        with_mac2.extend_from_slice(&m2);
+        assert!(
+            checker.verify_mac2(&with_mac2, &addr(1000)),
+            "mac2 обязан сходиться для адреса, на который выдан cookie"
+        );
+    }
+
+    #[test]
+    fn cookie_is_bound_to_source_address() {
+        // Cookie выдан на адрес A: mac2 для сообщения «с адреса B»
+        // обязан провалиться — иначе атакующий с чужого IP подделал бы
+        // доказательство получения.
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let checker = CookieChecker::new(r_public);
+        let mut generator = CookieGenerator::new(&r_public);
+
+        let msg = fake_init();
+        let reply = checker.create_reply(&msg, 1, &addr(1000)).unwrap();
+        let mut mac1 = [0u8; MAC2_LEN];
+        mac1.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
+        generator.note_mac1(mac1);
+        generator.consume_reply(&reply).unwrap();
+
+        let mut with_mac2 = msg;
+        let m2 = generator.mac2_for(&with_mac2).unwrap();
+        with_mac2.extend_from_slice(&m2);
+        assert!(
+            !checker.verify_mac2(&with_mac2, &addr(2000)),
+            "cookie с адреса :1000 не имеет права подходить адресу :2000"
+        );
+    }
+
+    #[test]
+    fn reply_cannot_be_replayed_for_another_message() {
+        // AAD = mac1 исходного сообщения: тот же reply, но нота mac1
+        // другой попытки — расшифровка обязана провалиться.
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let checker = CookieChecker::new(r_public);
+        let mut generator = CookieGenerator::new(&r_public);
+
+        let msg = fake_init();
+        let reply = checker.create_reply(&msg, 1, &addr(1000)).unwrap();
+        generator.note_mac1([9u8; MAC2_LEN]); // mac1 ДРУГОЙ попытки
+        assert_eq!(
+            generator.consume_reply(&reply),
+            Err(HandshakeError::AuthFailed),
+            "reply привязан к mac1 и не переигрывается под другую попытку"
+        );
+    }
+
+    #[test]
+    fn rotation_invalidates_old_cookies() {
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let mut checker = CookieChecker::new(r_public);
+        let mut generator = CookieGenerator::new(&r_public);
+
+        let msg = fake_init();
+        let reply = checker.create_reply(&msg, 1, &addr(1000)).unwrap();
+        let mut mac1 = [0u8; MAC2_LEN];
+        mac1.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
+        generator.note_mac1(mac1);
+        generator.consume_reply(&reply).unwrap();
+
+        let mut with_mac2 = msg;
+        let m2 = generator.mac2_for(&with_mac2).unwrap();
+        with_mac2.extend_from_slice(&m2);
+        assert!(checker.verify_mac2(&with_mac2, &addr(1000)));
+
+        checker.rotate();
+        assert!(
+            !checker.verify_mac2(&with_mac2, &addr(1000)),
+            "после ротации секрета старый cookie обязан умереть"
+        );
+    }
+
+    #[test]
+    fn reply_size_matches_spec() {
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let checker = CookieChecker::new(r_public);
+        let reply = checker.create_reply(&fake_init(), 1, &addr(1)).unwrap();
+        assert_eq!(reply.len(), COOKIE_REPLY_LEN);
+        assert_eq!(reply[0], 3, "тип CookieReply");
+    }
+
+    #[test]
+    fn mac2_without_cookie_is_wrong_state() {
+        let (_r_static, r_public) = wirelite_crypto::dh::generate_keypair();
+        let generator = CookieGenerator::new(&r_public);
+        assert_eq!(
+            generator.mac2_for(&fake_init()),
+            Err(HandshakeError::WrongState)
+        );
     }
 }

@@ -163,7 +163,10 @@ impl JunkPattern {
         // количества junk-пакетов это почти безобидно, но «равномерное» в
         // комментарии было неправдой, а распределение размеров ниже
         // считалось всерьёз. Отбираем с отбрасыванием.
-        let count = uniform_below(blake2s(b"wirelite-junk-seed-v1", session_seed), Self::MAX_COUNT as u32 + 1) as u8;
+        let count = uniform_below(
+            blake2s(b"wirelite-junk-seed-v1", session_seed),
+            Self::MAX_COUNT as u32 + 1,
+        ) as u8;
 
         let mut sizes = [0u16; Self::MAX_JUNK];
         let mut headers = [[0u8; Self::MAX_HEADER]; Self::MAX_JUNK];

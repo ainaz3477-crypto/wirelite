@@ -117,8 +117,7 @@ const IFF_TUN_IOC_SIZE: u32 = 4;
 
 /// Номер команды TUNSETIFF, вычисленный по правилам `_IOW` для 32-битного
 /// little-endian слова.
-const TUNSETIFF: libc::c_ulong = ((IFF_TUN_IOC_WRITE
-    << IFF_TUN_IOC_DIRSHIFT)
+const TUNSETIFF: libc::c_ulong = ((IFF_TUN_IOC_WRITE << IFF_TUN_IOC_DIRSHIFT)
     | (IFF_TUN_IOC_SIZE << IFF_TUN_IOC_SIZESHIFT)
     | (IFF_TUN_IOC_TYPE << IFF_TUN_IOC_TYPESHIFT)
     | (202 << IFF_TUN_IOC_NRSHIFT)) as libc::c_ulong;
@@ -521,7 +520,10 @@ mod tests {
     fn error_messages_are_informative() {
         // Проверка текста ошибки: она попадает в лог демона, и
         // «ошибка ввода-вывода» без деталей бесполезна.
-        let e = TunError::Truncated { got: 100, need: 1420 };
+        let e = TunError::Truncated {
+            got: 100,
+            need: 1420,
+        };
         let text = e.to_string();
         assert!(text.contains("100"));
         assert!(text.contains("1420"));

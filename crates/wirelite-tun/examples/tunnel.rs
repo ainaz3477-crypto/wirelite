@@ -126,10 +126,7 @@ fn pump_udp_to_tun(
                 match tun.write_packet(&buf[..n]) {
                     Ok(()) => {
                         let c = counters.udp_to_tun.fetch_add(1, Ordering::Relaxed) + 1;
-                        println!(
-                            "[udp->tun] {n} байт от {from} в {} (всего {c})",
-                            tun.name()
-                        );
+                        println!("[udp->tun] {n} байт от {from} в {} (всего {c})", tun.name());
                     }
                     Err(e) => return Err(format!("запись в TUN: {e}")),
                 }
@@ -151,9 +148,8 @@ fn run(bind_port: u16, peer: Option<SocketAddr>) -> Result<(), String> {
     let tun = Arc::new(TunDevice::open("").map_err(|e| format!("TUN: {e}"))?);
     println!("[relay] TUN открыт: {}", tun.name());
 
-    let socket = Arc::new(
-        UdpSocket::bind(("0.0.0.0", bind_port)).map_err(|e| format!("bind: {e}"))?,
-    );
+    let socket =
+        Arc::new(UdpSocket::bind(("0.0.0.0", bind_port)).map_err(|e| format!("bind: {e}"))?);
     socket
         .set_read_timeout(Some(UDP_READ_TIMEOUT))
         .map_err(|e| format!("read timeout: {e}"))?;

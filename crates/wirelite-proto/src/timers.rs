@@ -337,7 +337,10 @@ mod tests {
                 high += 1;
             }
         }
-        assert!(low > 60 && high > 60, "распределение перекошено: {low}/{high}");
+        assert!(
+            low > 60 && high > 60,
+            "распределение перекошено: {low}/{high}"
+        );
     }
 
     #[test]

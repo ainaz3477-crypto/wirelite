@@ -76,7 +76,10 @@ impl Signature {
 /// Один источник энтропии на все поля: так проще и нет риска, что
 /// одно поле случайно окажется заполнено нулями.
 fn material(session_seed: &[u8; 32], counter: u64, domain: &[u8]) -> [u8; 32] {
-    blake2s(domain, &[session_seed.as_slice(), &counter.to_le_bytes()].concat())
+    blake2s(
+        domain,
+        &[session_seed.as_slice(), &counter.to_le_bytes()].concat(),
+    )
 }
 
 /// Случайный байт без смещения к нулям.
@@ -115,7 +118,10 @@ fn uniform_below(random: &[u8; 32], start: usize, bound: u32) -> u32 {
     }
     // Отбрасывание: перемешиваем и пробуем снова. Второй круг
     // проходит практически всегда, потому что count намного меньше 2^32.
-    v = (v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) % space;
+    v = (v
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407))
+        % space;
     if v < limit {
         return (v % count) as u32;
     }
@@ -134,9 +140,9 @@ fn build_quic(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
 
     pkt[0] = 0xC0 | (unbiased(&r, 0) & 0x30); // long header, Initial, fixed bit
     pkt[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes()); // версия QUIC v1
-    // Длина payload: остаток пакета минус заголовок. Настоящий QUIC
-    // кодирует это как varint, но для 1-байтовой формы достаточно
-    // младшего байта длины.
+                                                              // Длина payload: остаток пакета минус заголовок. Настоящий QUIC
+                                                              // кодирует это как varint, но для 1-байтовой формы достаточно
+                                                              // младшего байта длины.
     let body = (pkt.len() - 28) as u16;
     pkt[5] = 0x40 | ((body >> 8) & 0x3f) as u8; // 2-байтовый varint
     pkt[6] = (body & 0xff) as u8;
@@ -239,8 +245,8 @@ fn build_dns(pkt: &mut [u8], seed: &[u8; 32], counter: u64) {
                 pkt[pos] = 0x00; // конец имени
                 pkt[pos + 1..pos + 3].copy_from_slice(&qtype.to_be_bytes());
                 pkt[pos + 3..pos + 5].copy_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
-                // Остаток — случайные байты, чтобы длина пакета не
-                // выдавала структуру.
+                                                                            // Остаток — случайные байты, чтобы длина пакета не
+                                                                            // выдавала структуру.
                 for (i, slot) in pkt.iter_mut().enumerate().skip(pos + 5) {
                     *slot = unbiased(&r, i);
                 }
@@ -406,8 +412,8 @@ mod tests {
         // не должны «поехать», потому что они пишутся после проверки границ.
         for len in [40usize, 48, 56] {
             let p = Signature::DnsQuery.build(len, &seed(11), 0);
-            let labels = parse_qname(&p)
-                .unwrap_or_else(|| panic!("длина {len}: имя не разобралось"));
+            let labels =
+                parse_qname(&p).unwrap_or_else(|| panic!("длина {len}: имя не разобралось"));
             assert_eq!(labels.len(), 3, "длина {len}: меток {labels:?}");
         }
     }
@@ -458,7 +464,11 @@ mod tests {
         // означает панику. Проверяем весь диапазон, а не пару значений.
         for len in 60usize..=120 {
             let p = Signature::TlsClientHello.build(len, &seed(6), 0);
-            assert!(p.len() >= 60 && p.len() <= 1400, "длина {len} дала {}", p.len());
+            assert!(
+                p.len() >= 60 && p.len() <= 1400,
+                "длина {len} дала {}",
+                p.len()
+            );
         }
     }
 

@@ -78,10 +78,10 @@ fn session_survives_endpoint_change_on_real_sockets() {
     // flush перед каждой запечаткой: без него второй seal_into уходит в
     // слот 1, а ready()[0] отправляет СТАРЫЙ пакет — реплей самого себя.
     batch.flush();
-    client.seal_into(b"hello from old addr", &mut batch).unwrap();
-    client_old
-        .send_to(&batch.ready()[0], server_addr)
+    client
+        .seal_into(b"hello from old addr", &mut batch)
         .unwrap();
+    client_old.send_to(&batch.ready()[0], server_addr).unwrap();
 
     buf.resize(1600, 0);
     let (n, from) = server.recv_from(&mut buf).unwrap();
@@ -89,14 +89,17 @@ fn session_survives_endpoint_change_on_real_sockets() {
     assert_eq!(from, client_old.local_addr().unwrap());
     let (_c, payload) = table.open_authenticate(&mut buf, from).unwrap();
     assert!(payload.starts_with(b"hello from old addr"));
-    assert_eq!(table.endpoint(s_ids.local), Some(client_old.local_addr().unwrap()));
+    assert_eq!(
+        table.endpoint(s_ids.local),
+        Some(client_old.local_addr().unwrap())
+    );
 
     // --- Шаг 2: клиент «переезжает» — новый сокет, новый порт. ---
     batch.flush();
-    client.seal_into(b"hello from new addr", &mut batch).unwrap();
-    client_new
-        .send_to(&batch.ready()[0], server_addr)
+    client
+        .seal_into(b"hello from new addr", &mut batch)
         .unwrap();
+    client_new.send_to(&batch.ready()[0], server_addr).unwrap();
 
     buf.resize(1600, 0);
     let (n, from) = server.recv_from(&mut buf).unwrap();
@@ -115,7 +118,9 @@ fn session_survives_endpoint_change_on_real_sockets() {
 
     // --- Шаг 3: ответ уходит на НОВЫЙ адрес, старый молчит. ---
     batch.flush();
-    server_tx.seal_into(b"reply to the new addr", &mut batch).unwrap();
+    server_tx
+        .seal_into(b"reply to the new addr", &mut batch)
+        .unwrap();
     server
         .send_to(&batch.ready()[0], table.endpoint(s_ids.local).unwrap())
         .unwrap();
@@ -144,7 +149,9 @@ fn session_survives_endpoint_change_on_real_sockets() {
     buf.resize(1600, 0);
     let (n, _) = server.recv_from(&mut buf).unwrap();
     buf.truncate(n);
-    assert!(table.open_authenticate(&mut buf, client_new.local_addr().unwrap()).is_ok());
+    assert!(table
+        .open_authenticate(&mut buf, client_new.local_addr().unwrap())
+        .is_ok());
 
     // Та же датаграмма от атакующего — реплей.
     attacker.send_to(&packet, server_addr).unwrap();

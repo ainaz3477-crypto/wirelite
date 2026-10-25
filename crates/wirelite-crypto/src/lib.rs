@@ -6,14 +6,14 @@
 //! потому что протокол не должен зависеть от конкретного AEAD.
 
 pub mod aead;
-pub mod hash;
 pub mod dh;
+pub mod hash;
 
-pub use aead::{Aead, AeadError, AeadKind, KeyInit, Nonce, default_aead};
-pub use hash::{blake2s, derive_direction_keys, derive_rekey, hkdf_blake2s};
-pub use dh::{SHARED_KEY_LEN, StaticDhCache, StaticSecret, x25519, public_key, OsRng};
+pub use aead::{default_aead, Aead, AeadError, AeadKind, KeyInit, Nonce};
 /// Длина публичного ключа X25519 — единый источник истины в `dh`.
 pub use dh::PUBLIC_KEY_LEN;
+pub use dh::{public_key, x25519, OsRng, StaticDhCache, StaticSecret, SHARED_KEY_LEN};
+pub use hash::{blake2s, derive_direction_keys, derive_rekey, hkdf_blake2s};
 
 /// Максимальный размер пакета, который мы готовы принять/отправить.
 ///
@@ -75,7 +75,10 @@ mod tests {
 
     #[test]
     fn max_payload_fits_in_max_packet() {
-        assert_eq!(MAX_AEAD_PAYLOAD + TRANSPORT_HEADER_LEN + TAG_LEN, MAX_PACKET_SIZE);
+        assert_eq!(
+            MAX_AEAD_PAYLOAD + TRANSPORT_HEADER_LEN + TAG_LEN,
+            MAX_PACKET_SIZE
+        );
     }
 
     #[test]
