@@ -701,6 +701,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wirelite-handshake"
+version = "0.1.0"
+dependencies = [
+ "wirelite-crypto",
+ "wirelite-session",
+ "zeroize",
+]
+
+[[package]]
 name = "wirelite-proto"
 version = "0.1.0"
 dependencies = [

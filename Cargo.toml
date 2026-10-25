@@ -6,6 +6,7 @@ members = [
     "crates/wirelite-config",
     "crates/wirelite-session",
     "crates/wirelite-tun",
+    "crates/wirelite-handshake",
 ]
 
 [workspace.package]

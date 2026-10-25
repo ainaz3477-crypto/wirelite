@@ -35,6 +35,7 @@ crates/
   wirelite-proto/     маскировка: диапазоны, псевдопротокольные дампы, таймеры, junk, padding
   wirelite-config/    конфиги в формате WireGuard
   wirelite-session/   сессии, батчинг, шифрование пакетов, replay-окно, роуминг
+  wirelite-handshake/ согласование ключей: 2-DH, Init/Response, mac1, replay Init
 ```
 
 Крейт `wirelite-tun` работает с сетью: открывает `/dev/net/tun`, настраивает
@@ -72,6 +73,7 @@ TUN ↔ UDP без шифрования, `relay` — то же самое под
 
 | Компонент | Куда подключать |
 |---|---|
+| Хендшейк (`wirelite-handshake`): Init/Response, mac1, timestamp | интеграция с UDP-путём вместо PSK |
 | Маскировочные размеры и диапазоны | следующий этап после хендшейка |
 | Псевдопротокольные дампы QUIC/DNS/TLS | там же |
 | Рандомизация таймеров | там же |
