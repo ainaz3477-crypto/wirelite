@@ -20,6 +20,7 @@ wirelite-crypto = { path = "crates/wirelite-crypto" }
 wirelite-proto = { path = "crates/wirelite-proto" }
 wirelite-config = { path = "crates/wirelite-config" }
 wirelite-session = { path = "crates/wirelite-session" }
+wirelite-handshake = { path = "crates/wirelite-handshake" }
 wirelite-tun = { path = "crates/wirelite-tun" }
 
 # Linux: ioctl TUNSETIFF и файловый дескриптор. Крейт wirelite-tun

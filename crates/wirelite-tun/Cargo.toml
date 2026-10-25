@@ -14,5 +14,10 @@ libc = { workspace = true }
 [dev-dependencies]
 wirelite-crypto = { workspace = true }
 wirelite-session = { workspace = true }
+# Пример handshake_relay: согласование ключей и таймеры повтора.
+wirelite-handshake = { workspace = true }
+wirelite-proto = { workspace = true }
 # Пример генерирует соль для nonce через системный источник.
 rand_core = { workspace = true }
+# Затирание буферов в примере handshake_relay.
+zeroize = { workspace = true }

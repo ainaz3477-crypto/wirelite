@@ -734,7 +734,10 @@ dependencies = [
  "libc",
  "rand_core",
  "wirelite-crypto",
+ "wirelite-handshake",
+ "wirelite-proto",
  "wirelite-session",
+ "zeroize",
 ]
 
 [[package]]
