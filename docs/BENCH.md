@@ -73,6 +73,11 @@ AES-GCM выигрывает в 2.6–3.0 раза, и это **не** пере�
 | `dh/public_key/from_static_secret` | 47.7 мкс | 53.3 мкс |
 | `dh/handshake_shape/full_2dh_wireguard` | **302.0 мкс** | 361.9 мкс |
 | `dh/handshake_shape/resume_1dh_wirelite` | **158.2 мкс** | 179.4 мкс |
+
+> Цифры `resume_1dh_wirelite` — замер однодховской схемы (design §3.2).
+> Реализованный хендшейк этапа 4 — стандартный 2-DH; DH-кэш подключается
+> этапом 6 после проверки схемы. Для текущего кода актуальна строка
+> 2-DH, 1-DH — прогноз экономии.
 | `dh/cache_build/static_dh_cache_new` | 149.4 мкс | 179.5 мкс |
 | `dh/cache_read/cached_secret` | **578 пс** | 381 пс |
 | `hash/blake2s/unkeyed_32b` | 333 нс | 308 нс |

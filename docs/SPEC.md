@@ -81,9 +81,10 @@ UDP-сокетах `wirelite-session/tests/roaming.rs`):
 для демультиплексирования и `peer.SetEndpointFromPacket` после
 аутентификации (`device/receive.go`).
 
-Пока нет handshake (этап 4), индексы задают конфигурацией (флаги
-`--idx-a`/`--idx-b` примера `relay`): handshake будет обмениваться ими
-в Init/Response, как WireGuard.
+Handshake (этап 4) обменивается индексами в Init/Response, как
+WireGuard: инициатор кладёт свой `sender_idx`, ответчик называет свой
+в Response. В старом примере `relay` индексы по-прежнему задают
+конфигурацией (`--idx-a`/`--idx-b`).
 
 ### 2.1 Nonce и счётчик
 
