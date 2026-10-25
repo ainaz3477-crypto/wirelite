@@ -80,14 +80,16 @@ impl TimerRange {
 
     /// Диапазон по умолчанию, близкий к WireGuard, но размытый.
     ///
-    /// WireGuard: keepalive 10 с, rekey 120 с, таймауты фиксированы.
+    /// WireGuard: keepalive 10 с, rekey 120 с, сдача хендшейка ~90 с.
     /// Мы берём те же величины как середину и раздвигаем, чтобы
     /// соседние сессии не совпадали.
     pub fn default_for(timer: Timer) -> Self {
         match timer {
             Timer::Rekey => Self::new(100_000, 140_000),
             Timer::Keepalive => Self::new(8_000, 15_000),
-            Timer::HandshakeTimeout => Self::new(1_000, 3_000),
+            // Полный бюджет попыток handshake, а не ожидание одного
+            // ответа: драйвер сдаётся, когда время кончилось. У WG ~90 с.
+            Timer::HandshakeTimeout => Self::new(20_000, 30_000),
             Timer::HandshakeRetry => Self::new(200, 600),
             Timer::SessionTimeout => Self::new(150_000, 180_000),
         }

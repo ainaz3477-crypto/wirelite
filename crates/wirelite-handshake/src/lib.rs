@@ -35,6 +35,12 @@ use wirelite_crypto::hash::{blake2s, derive_direction_keys, hkdf_blake2s};
 use wirelite_crypto::{KEY_LEN, TAG_LEN};
 use zeroize::Zeroize;
 
+pub mod cookie;
+pub mod driver;
+
+pub use cookie::{CookieChecker, CookieGenerator, COOKIE_REPLY_LEN};
+pub use driver::{DriverState, InitiatorDriver};
+
 /// Хэш BLAKE2s.
 const HASH_LEN: usize = 32;
 
@@ -61,6 +67,10 @@ pub const INIT_HEADER_LEN: usize = 8; // type(1) + reserved(3) + sender_idx(4)
 pub const INIT_MAC1_OFFSET: usize = INIT_HEADER_LEN + 32 + 49 + 24;
 /// Полный размер Init с mac1.
 pub const INIT_LEN: usize = INIT_MAC1_OFFSET + 16;
+/// Init с mac1 и mac2 (повтор после CookieReply).
+pub const INIT_LEN_WITH_MAC2: usize = INIT_LEN + MAC2_LEN;
+/// Размер mac1/mac2 — 16 байт, как у WireGuard.
+pub const MAC2_LEN: usize = 16;
 
 /// Смещение mac1 в Response: заголовок(12) + e_r.pub(32) + empty(16).
 pub const RESPONSE_MAC1_OFFSET: usize = 12 + 32 + 16;
@@ -121,7 +131,9 @@ fn verify_mac1(
     msg: &[u8],
     offset: usize,
 ) -> Result<(), HandshakeError> {
-    if msg.len() != offset + 16 {
+    // Длина не обязана быть ровно offset+16: повтор с mac2 длиннее на
+    // 16 байт. Проверяем mac1 по его полю, а не по всей длине.
+    if msg.len() < offset + MAC2_LEN {
         return Err(HandshakeError::BadFormat);
     }
     let expected = mac1(peer_static_public, &msg[..offset]);
@@ -396,19 +408,6 @@ impl Initiator {
     }
 }
 
-/// Данные Init, извлечённые ответчиком.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InitData {
-    /// Статический публичный ключ инициатора — по нему пиров узнают.
-    pub initiator_static: [u8; 32],
-    /// Индекс сессии инициатора (его локальный).
-    pub sender_idx: u32,
-    /// Предложенный примитив датапайна.
-    pub aead: AeadKind,
-    /// Timestamp из Init — вызывающий проверяет рост per-peer.
-    pub timestamp_nanos: u64,
-}
-
 /// Замороженное состояние после принятого Init: то, что нужно
 /// `create_response`. Забирает эфемерные секреты из Init.
 ///
@@ -455,12 +454,38 @@ impl Responder {
         dh::public_key(&self.static_secret)
     }
 
-    /// Принимает Init. mac1 — до криптоопераций; timestamp — строго
-    /// больше последнего принятого от этого статического ключа.
+    /// Принимает Init без mac2 (129 байт). mac1 — до криптоопераций;
+    /// timestamp — строго больше последнего принятого от этого ключа.
     pub fn accept_init(&mut self, msg: &[u8]) -> Result<PendingInit, HandshakeError> {
         if msg.first() != Some(&MSG_TYPE_INIT) || msg.len() != INIT_LEN {
             return Err(HandshakeError::BadFormat);
         }
+        self.accept_init_inner(msg)
+    }
+
+    /// Принимает Init с mac2 (145 байт): работает под нагрузкой.
+    ///
+    /// mac1 проверяется как всегда; затем mac2 — через [`CookieChecker`]
+    /// по адресу источника. mac2 без свежего cookie от нас существовать
+    /// не может, поэтому проверка идёт до любых DH.
+    pub fn accept_init_checked(
+        &mut self,
+        msg: &[u8],
+        checker: &CookieChecker,
+        src: &std::net::SocketAddr,
+    ) -> Result<PendingInit, HandshakeError> {
+        if msg.first() != Some(&MSG_TYPE_INIT) || msg.len() != INIT_LEN_WITH_MAC2 {
+            return Err(HandshakeError::BadFormat);
+        }
+        if !checker.verify_mac2(msg, src) {
+            return Err(HandshakeError::AuthFailed);
+        }
+        self.accept_init_inner(msg)
+    }
+
+    /// Общий путь для обоих размеров: тело Init одинаково, mac2 в
+    /// расписание не входит.
+    fn accept_init_inner(&mut self, msg: &[u8]) -> Result<PendingInit, HandshakeError> {
         // mac1 адресован НАШЕМУ статическому ключу. До расшифровки мы не
         // знаем, чей это Init, поэтому mac1 проверяем своим ключом:
         // неверный mac1 = пакет не нам, до X25519 дело не доходит.

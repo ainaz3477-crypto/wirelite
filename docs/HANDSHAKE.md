@@ -122,23 +122,68 @@ offset  size  поле
 (16) при работе под нагрузкой → 92, как у WG Response. В первой
 реализации — ровно 76.
 
+### 2.1 CookieReply — 64 байта (работа под нагрузкой)
+
+```
+offset  size  поле
+0       1     type = 3
+1       3     reserved = 0
+4       4     receiver_idx    — эхо sender_idx из Init-нарушителя
+8       24    nonce           — случайный, XChaCha-нonce
+32      32    enc_cookie      — cookie (16) + тег (16)
+```
+
+Механика повторяет `wireguard-go/device/cookie.go`:
+
+- Секретный элемент — `CookieChecker.secret` ответчика (32 случайных
+  байта, ротация — политика демона; у WG 120 с).
+- `cookie = MAC(secret, src_addr)[..16]`, где `src_addr` — ip-октеты +
+  порт BE. Ключ секрета не публичен: cookie нельзя вычислить со стороны.
+- `enc_cookie = XChaCha20Poly1305(key = H(pub || LABEL_MAC2), nonce,
+  pt = cookie, aad = mac1_init'а)`. Ключ шифрования выводится из
+  ПУБЛИЧНЫХ данных — секретен сам cookie; AAD привязывает ответ к
+  конкретной попытке, переигрывать его под другое сообщение нельзя.
+  XChaCha (24-байтный nonce) вместо 96-битного — как у WG: ответы
+  шлются без rate limit под DoS.
+- mac2 в повторном Init: `mac2 = MAC(cookie, msg[..129])` — закрывает
+  всё до себя, включая mac1. Повтор имеет размер 145 байт.
+- mac1 проверяется всегда; mac2 — только когда сообщение 145 байт и
+  ответчик решил, что он под нагрузкой. Проверка mac2 до любых DH.
+
+Инициатор держит `CookieGenerator`: mac1 своей последней попытки
+(AAD для расшифровки), полученный cookie, сборку mac2.
+
 ## 3. Состояния и таймеры
 
 ```
-Инициатор:  Idle ──create_init──> InitSent ──consume_response──> Established
-                │                     │
-                │                     └── таймер повторного Init (rekey)
-Ответчик:   AcceptInit (без состояния: init принят → PendingInit) ──create_response──> Established
+Инициатор (InitiatorDriver, driver.rs):
+    Idle ──start()──> InitSent ──handle_response()──> Established
+                          │      │
+                          │      └── on_timeout(): повтор Init каждые
+                          │           handshake_retry_ms; при исчерпании
+                          │           max_attempts или handshake_timeout_ms
+                          │           → Expired
+                          └── on_cookie_reply(): cookie запомнен, повтор
+                               уходит с mac2
+    Established ──needs_rekey()──> новый start() параллельно старой сессии
+
+Ответчик (Responder, без состояний): accept_init → PendingInit →
+    create_response → TransportKeys. Под нагрузкой: accept_init_checked
+    с CookieChecker.
 ```
 
-- `Established` держит `TransportKeys` и возвращает пару `Session`
-  (отправка/приём) с согласованным примитивом и индексами сессии.
-- Rekey: после `REKEY_AFTER_TIME`/`REKEY_AFTER_MESSAGES` инициатор
-  начинает новый Init поверх старой сессии; переключение — атомарная
-  замена пары сессий по `receiver_idx`. В первый заход — только
-  состояние и точки входа, политика таймеров подключается от
-  `wirelite-proto::timers`.
-- Срок жизни сессии и `expired` — после базовой проверки на проводе.
+- Часы не читаются крейтом: `now_ms` передаётся в методы. Драйвер
+  чистый, тесты двигают время руками.
+- Таймеры берутся из `wirelite_proto::timers::SessionTimers`
+  (per-session рандомизация из seed): retry 200–600 мс, бюджет
+  handshake 20–30 с (у WG ~90 с), rekey 100–140 с, keepalive 8–15 с.
+  `HandshakeTimeout` — это ПОЛНЫЙ бюджет попыток, а не ожидание одного
+  ответа.
+- Keepalive — пустой transport-пакет поверх `Session`; интервал даёт
+  `keepalive_ms`, решение — за демоном. Побочный эффект: keepalive от
+  переехавшего клиента обновляет адрес пира (роуминг, этап 3).
+- Timestamp растёт внутри драйвера на 1 мс за попытку — монотонность
+  независимо от стены.
 
 ## 4. Отклонения от WireGuard (честный список)
 
@@ -166,13 +211,14 @@ offset  size  поле
 
 | Компонент | Состояние |
 |---|---|
-| Крейт `wirelite-handshake` | в работе |
-| Key schedule §1 | реализуется |
-| Init/Response форматы §2 | реализуются |
-| mac1 | реализуется |
-| Timestamp replay | реализуется |
-| Согласование AEAD | реализуется |
-| State machine §3 | каркас |
-| Cookie reply (mac2) | не реализовано |
-| Таймеры rekey/retry | не реализованы |
-| Проверка на проводе | после крейта |
+| Крейт `wirelite-handshake` | **реализовано ядро**: 14 юнит + 3 UDP-теста |
+| Key schedule §1 | **реализовано** |
+| Init/Response форматы §2 | **реализовано** (129/76 байт) |
+| mac1 | **реализовано**, проверка до DH |
+| Timestamp replay | **реализовано** |
+| Согласование AEAD | **реализовано** |
+| CookieReply + mac2 §2.1 | **реализовано**, тест под нагрузкой на UDP |
+| State machine §3 (driver) | **реализовано**: retry, бюджет, rekey-флаг |
+| Keepalive | механика есть (пустой пакет), политика — за демоном |
+| UDP-интеграция в `relay` | не сделано (relay живёт на PSK) |
+| Проверка на проводе (2 хоста) | ожидает стенда |

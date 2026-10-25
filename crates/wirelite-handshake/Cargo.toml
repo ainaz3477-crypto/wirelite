@@ -8,6 +8,11 @@ description = "Хендшейк WireLite: 2-DH (Noise_IK), key schedule, Init/Re
 
 [dependencies]
 wirelite-crypto = { workspace = true }
+# Таймеры хендшейка: SessionTimers с per-session рандомизацией.
+wirelite-proto = { workspace = true }
+# CookieReply шифруется XChaCha20Poly1305 (24-байтный nonce, как в WG):
+# ответы без rate limit под DoS — 96-битный случайный nonce тесноват.
+chacha20poly1305 = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

@@ -704,7 +704,9 @@ dependencies = [
 name = "wirelite-handshake"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "wirelite-crypto",
+ "wirelite-proto",
  "wirelite-session",
  "zeroize",
 ]
