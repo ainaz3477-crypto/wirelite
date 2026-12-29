@@ -935,7 +935,7 @@ mod tests {
         // знающий ВСЁ публичное и владеющий формулой расписания, но не
         // имеющий c2 (секрет DH1/DH2), обязан отвергаться.
         let (i_static, _) = dh::generate_keypair();
-        let (r_static, r_public) = dh::generate_keypair();
+        let (_r_static, r_public) = dh::generate_keypair();
         let i_public = dh::public_key(&i_static);
         let mut init = Initiator::new(i_static, r_public, 0x1111, AeadKind::ChaCha20Poly1305);
         let init_msg = init.create_init(1).unwrap();
