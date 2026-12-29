@@ -319,11 +319,8 @@ impl Initiator {
 
         // Шаг 3: DH1 = DH(e, S_r) — проверяется low-order; далее
         // вносится в chaining key: c1 = HKDF(c0, DH1).
-        let dh1 = dh::x25519_checked(
-            self.e_secret.as_ref().unwrap(),
-            &self.responder_public,
-        )
-        .ok_or(HandshakeError::AuthFailed)?;
+        let dh1 = dh::x25519_checked(self.e_secret.as_ref().unwrap(), &self.responder_public)
+            .ok_or(HandshakeError::AuthFailed)?;
         self.c = kdf32(&self.c, &dh1, INFO_MIX_DH1);
         let k1 = kdf32(&self.c, &dh1, INFO_INIT_STATIC);
 
@@ -648,8 +645,8 @@ impl Responder {
 
         // DH4 = DH(e_r, S_i) вносится: c4. Тег под k3 — доказательство
         // владения S_r.priv: без c2 (секрет DH1/DH2) k3 не вывести.
-        let dh4 = dh::x25519_checked(&e_r_secret, &initiator_static)
-            .ok_or(HandshakeError::AuthFailed)?;
+        let dh4 =
+            dh::x25519_checked(&e_r_secret, &initiator_static).ok_or(HandshakeError::AuthFailed)?;
         let c4 = kdf32(&c3, &dh4, INFO_MIX_DH4);
         let k3 = kdf32(&c4, &dh4, INFO_RESP_STATIC);
         let empty_enc = seal_hs(&k3, &h, b"");
@@ -947,7 +944,10 @@ mod tests {
         // от нулевого c2 (реальный c2 ему недоступен — DH1/DH2 секретны).
         let (_, e_r_att) = dh::generate_keypair();
         let e_i_public: [u8; 32] = init_msg[8..40].try_into().unwrap();
-        let mut h = blake2s(b"", &[blake2s(b"", CONSTRUCTION).as_slice(), IDENTIFIER].concat());
+        let mut h = blake2s(
+            b"",
+            &[blake2s(b"", CONSTRUCTION).as_slice(), IDENTIFIER].concat(),
+        );
         for chunk in [
             e_i_public.as_slice(),
             &init_msg[40..89],
