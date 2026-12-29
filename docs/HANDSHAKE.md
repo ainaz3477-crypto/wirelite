@@ -36,10 +36,14 @@ h = H(c || "wirelite-handshake-v1")
 ```
 1. e = ephemeral()                          # свежая пара на каждый хендшейк
 2. h = H(h || e.pub)
-3. k1 = HKDF32(salt=c, ikm=DH(e, S_r.pub), info="wl-init-static")
-4. enc_s = AEAD(k1, n=0, aad=h, pt = S_i.pub || aead_kind(1 байт))   # 49 байт → 65 с тегом
+3. dh1 = DH(e, S_r.pub)
+   c = HKDF32(salt=c, ikm=dh1, info="wl-mix-dh1")
+   k1 = HKDF32(salt=c, ikm=dh1, info="wl-init-static")
+4. enc_s = AEAD(k1, n=0, aad=h, pt = S_i.pub || aead_kind(1 байт))   # 49 байт (33 + 16 тег)
 5. h = H(h || enc_s)
-6. k2 = HKDF32(salt=c, ikm=static_dh = DH(S_i.priv, S_r.pub), info="wl-init-ts")
+6. static_dh = DH(S_i.priv, S_r.pub)
+   c = HKDF32(salt=c, ikm=static_dh, info="wl-mix-dh2")
+   k2 = HKDF32(salt=c, ikm=static_dh, info="wl-init-ts")
 7. enc_ts = AEAD(k2, n=0, aad=h, pt = timestamp(8, u64 наносекунд LE)) # 24 с тегом
 8. h = H(h || enc_ts)
 9. mac1 = blake2s(key = H(H(S_r.pub) || "wirelite-mac1-v1"), data = msg[..mac1_offset])
@@ -61,13 +65,19 @@ h = H(c || "wirelite-handshake-v1")
 ```
 1. e_r = ephemeral()
 2. h = H(h || e_r.pub)
-3. c = HKDF32(salt=c, ikm=DH(e_r, e.pub), info="wl-resp-chain")   # эпх-эпх в цепочку
-4. k3 = HKDF32(salt=c, ikm=DH(e_r, S_i.pub), info="wl-resp-static")
+3. dh3 = DH(e_r, e.pub)
+   c = HKDF32(salt=c, ikm=dh3, info="wl-mix-dh3")                  # эпх-эпх в цепочку
+4. dh4 = DH(e_r, S_i.pub)
+   c = HKDF32(salt=c, ikm=dh4, info="wl-mix-dh4")
+   k3 = HKDF32(salt=c, ikm=dh4, info="wl-resp-static")
 5. empty = AEAD(k3, n=0, aad=h, pt = b"")                          # 16 байт тега
 6. h = H(h || empty)
 7. mac1 = blake2s(key = H(H(S_i.pub) || "wirelite-mac1-v1"), data = msg[..mac1_offset])
-8. Транспортные ключи: (k_t1, k_t2) = derive_direction_keys(c, salt = H("wirelite-transport-v1"))
-   Инициатор: send = k_t1, recv = k_t2. Ответчик: send = k_t2, recv = k_t1.
+8. Транспортные ключи и соли:
+   (k_t1, k_t2) = derive_direction_keys(c, salt = H("wirelite-transport-v1"))
+   (salt_i, salt_r) = salts_from_seed(blake2s(c, "wl-seed"))
+   Инициатор: send = k_t1, recv = k_t2, send_salt = salt_i, recv_salt = salt_r.
+   Ответчик:  send = k_t2, recv = k_t1, send_salt = salt_r, recv_salt = salt_i.
 ```
 
 Шаг 5 — доказательство владения статическим ключом: тег под `k3` может
@@ -194,7 +204,7 @@ offset  size  поле
 | Timestamp | TAI64N, 12 байт | u64 наносекунды LE, 8 байт | проще; главное — строгий рост per peer |
 | Согласование AEAD | нет (фикс. ChaChaPoly) | 1 байт в enc_s | у нас датапайн выбирается по железу |
 | Согласование данных о сессии | sender/receiver idx | те же | паритет |
-| Cookie reply | mac2 под нагрузкой | не реализовано (формат зарезервирован) | этап 4 продолжение |
+| Cookie reply | mac2 под нагрузкой | реализовано (CookieReply 64 байта, mac2, XChaCha20Poly1305) | этап 4; политика включения/DisableCookies — этап 5 |
 | PSK | опция в шедуле | слот зарезервирован, не включён | §1.3 |
 
 ## 5. Что НЕ защищает этот хендшейк (THREAT-MODEL §4)
@@ -211,7 +221,7 @@ offset  size  поле
 
 | Компонент | Состояние |
 |---|---|
-| Крейт `wirelite-handshake` | **реализовано ядро**: 14 юнит + 3 UDP-теста |
+| Крейт `wirelite-handshake` | **реализовано ядро**: 27 юнит-тестов (lib/cookie/driver) + 3 UDP-теста |
 | Key schedule §1 | **реализовано** |
 | Init/Response форматы §2 | **реализовано** (129/76 байт) |
 | mac1 | **реализовано**, проверка до DH |
@@ -221,4 +231,4 @@ offset  size  поле
 | State machine §3 (driver) | **реализовано**: retry, бюджет, rekey-флаг |
 | Keepalive | механика есть (пустой пакет), политика — за демоном |
 | UDP-интеграция | **сделано** в примере `handshake_relay` (полный путь, keepalive, --under-load) |
-| Проверка на проводе (2 хоста) | ожидает стенда |
+| Проверка на проводе | **выполнена** на VPS (два netns, veth): `notes/handshake-test-wire.md` |

@@ -6,6 +6,7 @@
 //! протокола — кэширование статического DH (см. `docs/DESIGN.md` §3.2).
 
 use rand_core::{CryptoRng, RngCore};
+use zeroize::Zeroize;
 
 /// 32-байтный приватный ключ.
 pub use x25519_dalek::StaticSecret;
@@ -45,6 +46,24 @@ pub fn x25519(secret: &StaticSecret, peer_public: &[u8; PUBLIC_KEY_LEN]) -> [u8;
         .to_bytes()
 }
 
+/// X25519 с отбраковкой low-order точек.
+///
+/// `x25519` доверяет входу: для ключей из конфига это верно. Публичный
+/// ключ из СЕТИ (эфемерка хендшейка) может быть low-order точкой:
+/// DH с ней даёт нулевой секрет — предсказуемое значение, из которого
+/// атакующий выведет те же ключи. Поэтому сетевые DH обязаны идти
+/// через эту функцию: `None` — точка low-order или нулевой вывод.
+pub fn x25519_checked(
+    secret: &StaticSecret,
+    peer_public: &[u8; PUBLIC_KEY_LEN],
+) -> Option<[u8; SHARED_KEY_LEN]> {
+    let shared = secret.diffie_hellman(&PublicKey::from(*peer_public));
+    if !shared.was_contributory() {
+        return None;
+    }
+    Some(shared.to_bytes())
+}
+
 /// Кэшированный статический DH — ключевая оптимизация `docs/DESIGN.md` §3.2.
 ///
 /// На WireGuard сервер при каждом хендшейке делает две операции X25519.
@@ -80,6 +99,13 @@ impl StaticDhCache {
     /// Кэш действителен для этого пира?
     pub fn matches(&self, peer_public: &[u8; PUBLIC_KEY_LEN]) -> bool {
         &self.peer == peer_public
+    }
+}
+
+impl Drop for StaticDhCache {
+    fn drop(&mut self) {
+        self.cached.zeroize();
+        self.peer.zeroize();
     }
 }
 

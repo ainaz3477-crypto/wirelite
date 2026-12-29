@@ -139,7 +139,9 @@ fn client_handshake(
 
     loop {
         match socket.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == server.ip() => match buf[0] {
+            // Длина до чтения байта типа: пустая датаграмма валидна
+            // для UDP и не должна паниковать клиент.
+            Ok((n, from)) if n >= 1 && from.ip() == server.ip() => match buf[0] {
                 wirelite_handshake::MSG_TYPE_RESPONSE => {
                     let keys = driver
                         .handle_response(&buf[..n], now_ms(start))
@@ -196,13 +198,21 @@ fn client_handshake(
 }
 
 /// Серверная фаза: ждём Init, отвечаем Response, отдаём ключи.
+///
+/// Ни одна ошибка входа не завершает сервер: короткая датаграмма,
+/// плохой mac2, replay — фон, а не сбой. Возвращается только по
+/// успешному обмену.
 fn server_handshake(
     socket: &UdpSocket,
     static_secret: &StaticSecret,
     under_load: bool,
+    allowed_peers: Option<std::collections::HashSet<[u8; 32]>>,
     verbose: bool,
 ) -> Result<(TransportKeys, SocketAddr), String> {
     let mut responder = Responder::new(StaticSecret::from(static_secret.to_bytes()));
+    if let Some(peers) = allowed_peers {
+        responder.set_allowed_peers(peers);
+    }
     let checker = CookieChecker::new(responder.public_key());
     let mut buf = vec![0u8; 1024];
 
@@ -210,7 +220,9 @@ fn server_handshake(
         let (n, from) = socket
             .recv_from(&mut buf)
             .map_err(|e| format!("UDP recv: {e}"))?;
-        if buf[0] != wirelite_handshake::MSG_TYPE_INIT {
+        // Длина ДО чтения байта типа: нулевая датаграмма валидна для
+        // UDP, и buf[0] на пустом буфере — паника сервера.
+        if n < 1 || buf[0] != wirelite_handshake::MSG_TYPE_INIT {
             counters_note_junk(verbose, n, from);
             continue;
         }
@@ -229,9 +241,17 @@ fn server_handshake(
             }
             continue;
         } else if under_load {
-            responder
-                .accept_init_checked(&buf[..n], &checker, &from)
-                .map_err(|e| format!("Init с mac2: {e}"))?
+            match responder.accept_init_checked(&buf[..n], &checker, &from) {
+                Ok(p) => p,
+                Err(e) => {
+                    // Плохой mac2 — ожидаемое поведение под флудом,
+                    // а не повод умирать.
+                    if verbose {
+                        println!("[hs] Init с mac2 отвергнут ({e}), молчим");
+                    }
+                    continue;
+                }
+            }
         } else {
             match responder.accept_init(&buf[..n]) {
                 Ok(p) => p,
@@ -616,7 +636,29 @@ fn main() {
                 .set_read_timeout(Some(Duration::from_secs(3600)))
                 .map_err(|e| eprintln!("{e}"))
                 .unwrap();
-            match server_handshake(&socket, &secret, under_load, verbose) {
+            // Allowlist пиров: без него любой, кто знает наш публичный
+            // ключ, получает Response и расходует X25519.
+            let allowed = match flag_value(&args, "--peer-key") {
+                Some(h) => match from_hex(h) {
+                    Ok(v) if v.len() == 32 => {
+                        let mut a = [0u8; 32];
+                        a.copy_from_slice(&v);
+                        let mut set = std::collections::HashSet::new();
+                        set.insert(a);
+                        Some(set)
+                    }
+                    Ok(v) => {
+                        eprintln!("--peer-key: 32 байта, получили {}", v.len());
+                        usage();
+                    }
+                    Err(e) => {
+                        eprintln!("--peer-key: {e}");
+                        usage();
+                    }
+                },
+                None => None,
+            };
+            match server_handshake(&socket, &secret, under_load, allowed, verbose) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("[hs] {e}");

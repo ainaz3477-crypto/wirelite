@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/36962514/README.md)
 # WireLite
 
 *Русская версия: [`README-ru.md`](README-ru.md)*
@@ -52,7 +51,8 @@ reads/writes IP packets. Three examples assemble a working path:
 `tunnel` — transparent unencrypted TUN ↔ UDP forwarding (milestone 1),
 `relay` — AEAD-encrypted with a shared secret from CLI args (milestones 2–3),
 `handshake_relay` — full tunnel over the handshake (milestone 4): client
-with retries, server with cookies under load, idle keepalives.
+with retries, server with cookies under load and `--peer-key` allowlist,
+idle keepalives.
 
 What is still missing: programmatic address and route setup
 (via netlink, milestone 5) and a standalone daemon binary —
@@ -86,7 +86,7 @@ it leaves the host.
 
 | Component | Where it plugs in |
 |---|---|
-| Obfuscation sizes and ranges | next stage after handshake |
+| Obfuscation sizes and ranges | milestone 8 (after daemon, DH cache, and batching) |
 | Pseudo-protocol dumps (QUIC/DNS/TLS) | same |
 | Timer randomization | same |
 | Junk packets and trailer | same |
@@ -109,15 +109,17 @@ as a DPI-bypass VPN: there is no on-wire obfuscation.
 | Header Protection | layer above the plaintext header |
 | DPI emulator | without it, bypass claims mean nothing |
 
-149 tests pass, clippy is clean on two platforms (Windows host and Linux
-cross-check). The handshake and data plane were additionally tested on a
-VPS testbed between two network namespaces — reports are in `notes/`.
+166 `#[test]` functions (plus doctests): 155 cross-platform and 11
+Linux-only in `wirelite-tun`; clippy is clean on two platforms (Windows
+host and Linux cross-check). The handshake and data plane were additionally
+tested on a VPS testbed between two network namespaces — reports are in
+`notes/`.
 
 ### Rough timeline expectations
 
 | Component | Estimate |
 |---|---|
-| Milestone 5: netlink, `Address` in configs, daemon | days; largest remaining piece |
+| Milestone 5: netlink, `DNS`/`Table`/`PostUp` in configs, daemon | days; largest remaining piece |
 | Milestone 6: DH cache in handshake on top of 2-DH | days; scheme needs equivalence proof |
 | Header Protection | days, layer above the plaintext header |
 | Probabilistic padding | day |
@@ -140,8 +142,8 @@ uses standard 2-DH, and the DH cache plugs in during milestone 6 once verified:
 2. **DH-less rekey.** A new key is derived from the current chain via KDF.
 
 3. **Batching and in-place encryption.** `BatchBuffer` holds 32 slots and
-   is reused across packets. No batched syscalls yet — the socket layer is
-   not wired for batching, so the batching effect is **unmeasured**.
+   is reused across packets. No batched syscalls (`sendmmsg`/`recvmmsg`) yet —
+   examples send one packet per syscall, so the batching effect is **unmeasured**.
 
 4. **Hardware-selected AEAD.** ChaCha20-Poly1305 by default, AES-256-GCM
    when the CPU supports AES-NI and PCLMULQDQ. On VPS: 18 vs 33 MiB/s
@@ -167,15 +169,17 @@ Current state:
 
 | AWG 3.x mechanism | WireLite |
 |---|---|
-| Random per-packet header from range | **yes**, ranges |
-| Pseudo-protocol packets (CPS) | **yes**, QUIC/DNS/TLS |
+| Random per-packet header from range | **yes**, ranges (in `wirelite-proto`, not yet on wire) |
+| Pseudo-protocol packets (CPS) | **yes**, QUIC/DNS/TLS (in `wirelite-proto`, not yet on wire) |
 | Timer randomization from ranges | **yes** |
 | Header Protection | no |
-| Cookie mechanism | **yes** in handshake: mac2, CookieReply, `--under-load` |
+| Cookie mechanism | **yes** in handshake: `mac2`, `CookieReply`, `--under-load` (`DisableCookies` in milestone 5/8) |
 | Probabilistic padding | no, deterministic size-class only |
 
-Parity on the first three, behind on the rest. Full breakdown with dates
-and commit links in [`docs/AWG-AUDIT.md`](docs/AWG-AUDIT.md).
+Parity in `wirelite-proto` on the first three (not yet wired on the wire),
+cookie support in the handshake, and behind on Header Protection and
+probabilistic padding. Full breakdown with dates and commit links in
+[`docs/AWG-AUDIT.md`](docs/AWG-AUDIT.md).
 
 Work order is fixed: **tests → optimization → obfuscation.**
 
@@ -212,10 +216,12 @@ What remains unproven and what it means for users.
 | Padding does not statistically leak the protocol | **unverified** | No DPI emulator |
 | On-wire obfuscation helps at all | **no** | Obfuscation code is not called from `Session` |
 
-What is verified: 149 tests, clean clippy on two platforms, building on
+What is verified: 166 `#[test]` functions (155 cross-platform + 11
+Linux-only in `wirelite-tun`), clean clippy on two platforms, building on
 1 vCPU, and most importantly — handshake and data plane over the wire
-between two hosts: PSK-less key exchange, cookies under load, roaming with
-recovery via keepalive (reports in `notes/`).
+between two network namespaces (`veth`) on a VPS: PSK-less key exchange,
+cookies under load, roaming with recovery via keepalive (reports in
+`notes/`).
 
 Known fundamental limitation: padding does not eliminate payload length
 leakage via traffic volume. It aligns packet size distribution with typical
@@ -225,9 +231,9 @@ sends many small messages or fewer large ones.
 ## What's Next
 
 Milestones 1–4 are done and verified over the wire. Next is **milestone 5**:
-netlink (programmatic address and route setup), `Address`/`DNS` in configs,
-and a daemon. After that, the VPN connects on its own without manual flags
-or manual interface configuration.
+netlink (programmatic address and route setup), `DNS`/`Table`/`PostUp` in
+configs (`Address` is already supported), and a daemon. After that, the VPN
+connects on its own without manual flags or manual interface configuration.
 
 Verifying DPI bypass requires either a testbed inside a censored network
 or a custom DPI emulator. The second option is more practical and better

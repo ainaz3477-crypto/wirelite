@@ -166,9 +166,10 @@ impl InitiatorDriver {
     }
 
     /// Принимает CookieReply: расшифровывает cookie для следующей
-    /// попытки. Вызывать ДО `on_timeout`.
+    /// попытки. Вызывать ДО `on_timeout`. Сверяет receiver_idx с нашим
+    /// `sender_idx` — чужой ответ отсекается до криптографии.
     pub fn on_cookie_reply(&mut self, reply: &[u8]) -> Result<(), HandshakeError> {
-        self.cookie.consume_reply(reply)
+        self.cookie.consume_reply(reply, self.local_idx)
     }
 
     /// Пора перезапускать обмен (rekey): сессия старше `rekey_ms`.

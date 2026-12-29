@@ -187,9 +187,22 @@ impl CookieGenerator {
     }
 
     /// Расшифровывает CookieReply, запоминает cookie.
-    pub fn consume_reply(&mut self, reply: &[u8]) -> Result<(), HandshakeError> {
+    ///
+    /// `expected_receiver_idx` — наш `sender_idx` из последнего Init:
+    /// ответ обязан адресоваться нам. Чужой CookieReply не расшифруется
+    /// и так (ключ другой), но сверка индекса отсекает его до
+    /// криптографии.
+    pub fn consume_reply(
+        &mut self,
+        reply: &[u8],
+        expected_receiver_idx: u32,
+    ) -> Result<(), HandshakeError> {
         if reply.len() != COOKIE_REPLY_LEN || reply.first() != Some(&3) {
             return Err(HandshakeError::BadFormat);
+        }
+        let receiver_idx = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+        if receiver_idx != expected_receiver_idx {
+            return Err(HandshakeError::AuthFailed);
         }
         let last_mac1 = self.last_mac1.ok_or(HandshakeError::WrongState)?;
         let nonce: &[u8; 24] = &reply[8..32].try_into().unwrap();
@@ -255,7 +268,7 @@ mod tests {
         generator.note_mac1(mac1);
 
         assert!(!generator.has_cookie());
-        generator.consume_reply(&reply).unwrap();
+        generator.consume_reply(&reply, 42).unwrap();
         assert!(generator.has_cookie());
 
         // mac2 по этому cookie сходится у проверяющего для того же src.
@@ -282,7 +295,7 @@ mod tests {
         let mut mac1 = [0u8; MAC2_LEN];
         mac1.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
         generator.note_mac1(mac1);
-        generator.consume_reply(&reply).unwrap();
+        generator.consume_reply(&reply, 1).unwrap();
 
         let mut with_mac2 = msg;
         let m2 = generator.mac2_for(&with_mac2).unwrap();
@@ -305,7 +318,7 @@ mod tests {
         let reply = checker.create_reply(&msg, 1, &addr(1000)).unwrap();
         generator.note_mac1([9u8; MAC2_LEN]); // mac1 ДРУГОЙ попытки
         assert_eq!(
-            generator.consume_reply(&reply),
+            generator.consume_reply(&reply, 1),
             Err(HandshakeError::AuthFailed),
             "reply привязан к mac1 и не переигрывается под другую попытку"
         );
@@ -322,7 +335,7 @@ mod tests {
         let mut mac1 = [0u8; MAC2_LEN];
         mac1.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
         generator.note_mac1(mac1);
-        generator.consume_reply(&reply).unwrap();
+        generator.consume_reply(&reply, 1).unwrap();
 
         let mut with_mac2 = msg;
         let m2 = generator.mac2_for(&with_mac2).unwrap();

@@ -9,17 +9,18 @@
 //!
 //! * key schedule: цепочка `c`/`h`,.mixDH, шифрование статического
 //!   ключа и timestamp, вывод транспортных ключей;
-//! * форматы Init (145 байт) и Response (76 байт) с `mac1`;
+//! * форматы Init (129 байт, с `mac2` — 145 байт) и Response (76 байт) с `mac1`;
 //! * согласование AEAD датапайна одним байтом в Init;
 //! * отбраковка повторов Init по строгому росту timestamp;
 //! * `mac1` проверяется **до** любых криптоопераций — защита от DoS
-//!   через forcing X25519, как в WireGuard.
+//!   через forcing X25519, как в WireGuard;
+//! * CookieReply (64 байта, XChaCha20Poly1305) и `mac2` под нагрузкой (`cookie`),
+//!   машина состояний `InitiatorDriver` с таймерами (`driver`).
 //!
 //! # Чего здесь нет
 //!
-//! * Cookie reply (mac2) и работы под нагрузкой;
-//! * таймеров rekey/retry — точки входа готовы, политика подключается
-//!   от `wirelite-proto::timers`;
+//! * Политики «когда считать себя под нагрузкой» и ротации секрета cookie —
+//!   это задача демона (этап 5);
 //! * сети: крейт не открывает сокетов и не знает про UDP.
 //!
 //! # Сетевые допущения
@@ -50,9 +51,15 @@ const HASH_LEN: usize = 32;
 const CONSTRUCTION: &[u8] = b"WireLite v1 handshake construction";
 const IDENTIFIER: &[u8] = b"wirelite-handshake-v1";
 const LABEL_MAC1: &[u8] = b"wirelite-mac1-v1";
+/// Внесение DH в chaining key: каждый DH обязан уйти в `c`, иначе
+/// Response подделываем (см. HANDSHAKE.md §1 — «почему c обязан
+/// вбирать DH»).
+const INFO_MIX_DH1: &[u8] = b"wl-mix-dh1"; // DH(e_i, S_r)
+const INFO_MIX_DH2: &[u8] = b"wl-mix-dh2"; // DH(S_i, S_r)
+const INFO_MIX_DH3: &[u8] = b"wl-mix-dh3"; // DH(e_i, e_r)
+const INFO_MIX_DH4: &[u8] = b"wl-mix-dh4"; // DH(e_r, S_i)
 const INFO_INIT_STATIC: &[u8] = b"wl-init-static";
 const INFO_INIT_TS: &[u8] = b"wl-init-ts";
-const INFO_RESP_CHAIN: &[u8] = b"wl-resp-chain";
 const INFO_RESP_STATIC: &[u8] = b"wl-resp-static";
 const INFO_TRANSPORT: &[u8] = b"wirelite-transport-v1";
 
@@ -190,6 +197,7 @@ fn mix_h(h: &mut [u8; HASH_LEN], data: &[u8]) {
     let mut buf = Vec::with_capacity(HASH_LEN + data.len());
     buf.extend_from_slice(h);
     buf.extend_from_slice(data);
+    *h = blake2s(b"", &buf);
 }
 
 /// Готовые транспортные ключи — то, ради чего хендшейк.
@@ -289,6 +297,13 @@ impl Initiator {
     }
 
     /// Строит Init-сообщение. `timestamp_nanos` — монотонные наносекунды.
+    ///
+    /// Каждый DH вносится в chaining key (`c`): без этого Response
+    /// подделываем — оба DH ветки Response вычислимы атакующим из
+    /// публичных ключей, и только секрет в `c` (DH1 с `S_r.priv`)
+    /// отделяет настоящего ответчика. Заодно `k2` становится свежим на
+    /// каждый хендшейк: раньше он выводился из постоянного
+    /// static-DH с nonce 0 — повтор ключа между попытками.
     pub fn create_init(&mut self, timestamp_nanos: u64) -> Result<Vec<u8>, HandshakeError> {
         if self.e_secret.is_some() {
             // Повторный create_init без consume_response — ошибка
@@ -302,12 +317,15 @@ impl Initiator {
         // Шаг 2: h = H(h || e.pub)
         mix_h(&mut self.h, &e_public);
 
-        // Шаг 3: k1 из DH(e, S_r)
-        let k1 = kdf32(
-            &self.c,
-            &dh::x25519(self.e_secret.as_ref().unwrap(), &self.responder_public),
-            INFO_INIT_STATIC,
-        );
+        // Шаг 3: DH1 = DH(e, S_r) — проверяется low-order; далее
+        // вносится в chaining key: c1 = HKDF(c0, DH1).
+        let dh1 = dh::x25519_checked(
+            self.e_secret.as_ref().unwrap(),
+            &self.responder_public,
+        )
+        .ok_or(HandshakeError::AuthFailed)?;
+        self.c = kdf32(&self.c, &dh1, INFO_MIX_DH1);
+        let k1 = kdf32(&self.c, &dh1, INFO_INIT_STATIC);
 
         // Шаг 4: шифруем статический ключ + предложение примитива
         let mut plaintext = [0u8; 33];
@@ -321,8 +339,12 @@ impl Initiator {
         // Шаг 5: h = H(h || enc_s)
         mix_h(&mut self.h, &enc_s);
 
-        // Шаги 6-7: timestamp под статик-статик DH (кэшируемый)
-        let static_dh = dh::x25519(&self.static_secret, &self.responder_public);
+        // Шаги 6-7: static_dh (кэшируемый) вносится в цепочку (DH2),
+        // ключ timestamp выводится уже из c2 — свежего на каждый
+        // хендшейк.
+        let static_dh = dh::x25519_checked(&self.static_secret, &self.responder_public)
+            .ok_or(HandshakeError::AuthFailed)?;
+        self.c = kdf32(&self.c, &static_dh, INFO_MIX_DH2);
         let k2 = kdf32(&self.c, &static_dh, INFO_INIT_TS);
         let mut ts_buf = Vec::with_capacity(8);
         ts_buf.extend_from_slice(&timestamp_nanos.to_le_bytes());
@@ -372,20 +394,24 @@ impl Initiator {
         // Шаг 2: h = H(h || e_r.pub)
         mix_h(&mut self.h, &e_r_public);
 
-        // Шаг 3: c = HKDF(c, DH(e_i, e_r))
-        let c_new = kdf32(
+        // Шаг 3: DH3 = DH(e_i, e_r) вносится в цепочку — c3.
+        // Низкая точка от «ответчика» здесь означала бы нулевой DH3,
+        // но c3 всё равно требует c2 (секрет DH1/DH2), поэтому подделка
+        // не проходит и без этой проверки; она отсекает деградацию.
+        let c3 = kdf32(
             &self.c,
-            &dh::x25519(&e_secret, &e_r_public),
-            INFO_RESP_CHAIN,
+            &dh::x25519_checked(&e_secret, &e_r_public).ok_or(HandshakeError::AuthFailed)?,
+            INFO_MIX_DH3,
         );
-        self.c = c_new;
+        self.c = c3;
 
-        // Шаг 4-5: пустой plaintext под DH(e_r, S_i) = DH(S_i, e_r)
-        let k3 = kdf32(
-            &self.c,
-            &dh::x25519(&self.static_secret, &e_r_public),
-            INFO_RESP_STATIC,
-        );
+        // Шаг 4-5: DH4 = DH(e_r, S_i) = DH(S_i, e_r) — вносится (c4),
+        // тег пустого plaintext под k3 доказывает владение S_r.priv:
+        // без c2, требующего DH(e_i, S_r), k3 не вывести.
+        let dh4 = dh::x25519_checked(&self.static_secret, &e_r_public)
+            .ok_or(HandshakeError::AuthFailed)?;
+        self.c = kdf32(&self.c, &dh4, INFO_MIX_DH4);
+        let k3 = kdf32(&self.c, &dh4, INFO_RESP_STATIC);
         let empty_enc: &[u8] = &msg[44..60];
         open_hs(&k3, &self.h, empty_enc)?;
         mix_h(&mut self.h, empty_enc);
@@ -412,6 +438,9 @@ impl Initiator {
 ///
 /// Debug намеренно redacted: `c`/`h` — секретные состояния цепочки.
 pub struct PendingInit {
+    /// Chaining key после DH1 и DH2: секрет, известный только
+    /// инициатору и владельцу S_r.priv. Отсюда выводятся c3/c4 и
+    /// транспортные ключи — подделать Response без него нельзя.
     c: [u8; HASH_LEN],
     h: [u8; HASH_LEN],
     /// Статический публичный ключ инициатора из Init: адресует mac1
@@ -438,14 +467,43 @@ pub struct Responder {
     /// Наш локальный индекс сессии — назначается за раз обмену.
     /// Обычно случайный; коллизии разбиваются тегом, не перепутыванием.
     last_timestamps: std::collections::HashMap<[u8; 32], u64>,
+    /// Разрешённые статические ключи инициаторов. Пусто — принимать
+    /// всех (демон этапа 5 обязан заполнить из конфига: без allowlist
+    /// любой, кто знает наш публичный ключ, получает ответ и расходует
+    /// X25519).
+    allowed_peers: Option<std::collections::HashSet<[u8; 32]>>,
+    /// Граница replay-таблицы: после предела она сбрасывается. Без
+    /// границы атакующий раздувает память бесконечными Init от новых
+    /// «пиров». Цена сброса — один проходимый replay старого Init
+    /// (безопасно: транспортные ключи без секретов DH1/DH2 не вывести).
+    max_tracked_peers: usize,
 }
+
+/// Предел replay-таблицы. Пиры проекта измеряются десятками; 8192 —
+/// запас на сотни сканеров.
+const MAX_TRACKED_PEERS: usize = 8192;
 
 impl Responder {
     pub fn new(static_secret: StaticSecret) -> Self {
         Self {
             static_secret,
             last_timestamps: std::collections::HashMap::new(),
+            allowed_peers: None,
+            max_tracked_peers: MAX_TRACKED_PEERS,
         }
+    }
+
+    /// Ограничивает приём Init'ами статических ключей из списка.
+    ///
+    /// Вызывать до `accept_init`. Пустой список эквивалентен «всех» —
+    /// это поведение демона обязано переопределить.
+    pub fn set_allowed_peers(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        self.allowed_peers = if peers.is_empty() { None } else { Some(peers) };
+    }
+
+    /// Предел replay-таблицы для тестов.
+    pub fn set_max_tracked_peers(&mut self, n: usize) {
+        self.max_tracked_peers = n;
     }
 
     /// Публичный статический ключ — его дают пирам в конфиг.
@@ -494,19 +552,24 @@ impl Responder {
         let sender_idx = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
         let e_i_public: [u8; 32] = msg[8..40].try_into().unwrap();
 
-        let (c, mut h) = initial_chain();
+        let (c0, mut h) = initial_chain();
 
-        // k1 из DH(наш статик, их эпхемеральный) — единственный DH
-        // на этом этапе. Второй (статик-статик) может браться из кэша.
-        let k1 = kdf32(
-            &c,
-            &dh::x25519(&self.static_secret, &e_i_public),
-            INFO_INIT_STATIC,
-        );
+        // Зеркалим create_init: h = H(h || e_i.pub).
+        mix_h(&mut h, &e_i_public);
+
+        // DH1 = DH(S_r.priv, e_i.pub): сетевая эфемерка — проверка
+        // low-order обязательна. Вносится в цепочку зеркально
+        // инициатору: c1 = HKDF(c0, DH1), k1 из c1.
+        let dh1 = dh::x25519_checked(&self.static_secret, &e_i_public)
+            .ok_or(HandshakeError::AuthFailed)?;
+        let c1 = kdf32(&c0, &dh1, INFO_MIX_DH1);
+        let k1 = kdf32(&c1, &dh1, INFO_INIT_STATIC);
         let plain = open_hs(&k1, &h, &msg[40..89])?;
         if plain.len() != 33 {
             return Err(HandshakeError::AuthFailed);
         }
+        // Зеркалим create_init: h = H(h || enc_s) по шифртексту.
+        mix_h(&mut h, &msg[40..89]);
         let initiator_static: [u8; 32] = plain[..32].try_into().unwrap();
         let aead = match plain[32] {
             1 => AeadKind::ChaCha20Poly1305,
@@ -514,10 +577,13 @@ impl Responder {
             _ => return Err(HandshakeError::AuthFailed),
         };
 
-        // static_dh кэшируется у ответчика по пиру (DESIGN §3.2) —
-        // здесь прямое вычисление; кэш подключается на этапе 6.
-        let static_dh = dh::x25519(&self.static_secret, &initiator_static);
-        let k2 = kdf32(&c, &static_dh, INFO_INIT_TS);
+        // static_dh (кэшируемый по пиру, DESIGN §3.2) вносится в
+        // цепочку зеркально: c2 = HKDF(c1, static_dh), k2 из c2.
+        // Кэш подключается на этапе 6.
+        let static_dh = dh::x25519_checked(&self.static_secret, &initiator_static)
+            .ok_or(HandshakeError::AuthFailed)?;
+        let c2 = kdf32(&c1, &static_dh, INFO_MIX_DH2);
+        let k2 = kdf32(&c2, &static_dh, INFO_INIT_TS);
         let ts_plain = open_hs(&k2, &h, &msg[89..113])?;
         if ts_plain.len() != 8 {
             return Err(HandshakeError::AuthFailed);
@@ -528,14 +594,27 @@ impl Responder {
         mix_h(&mut h, &msg[89..113]);
         let timestamp_nanos = u64::from_le_bytes(ts_plain.try_into().unwrap());
 
+        // Авторизация: пир обязан быть в allowlist, если он задан.
+        if let Some(allowed) = &self.allowed_peers {
+            if !allowed.contains(&initiator_static) {
+                return Err(HandshakeError::AuthFailed);
+            }
+        }
+
         // Строгий рост timestamp per static key: защита от replay Init.
+        // Граница таблицы — против раздувания памяти сканерами.
+        if self.last_timestamps.len() >= self.max_tracked_peers
+            && !self.last_timestamps.contains_key(&initiator_static)
+        {
+            self.last_timestamps.clear();
+        }
         let last = self.last_timestamps.entry(initiator_static).or_insert(0);
         if timestamp_nanos <= *last {
             return Err(HandshakeError::Replay);
         }
         *last = timestamp_nanos;
         Ok(PendingInit {
-            c,
+            c: c2,
             h,
             initiator_static,
             e_i_public,
@@ -562,27 +641,28 @@ impl Responder {
         let (e_r_secret, e_r_public) = dh::generate_keypair();
         mix_h(&mut h, &e_r_public);
 
-        // c = HKDF(c, DH(e_r, e_i))
-        let c_new = kdf32(&c, &dh::x25519(&e_r_secret, &e_i_public), INFO_RESP_CHAIN);
-        let c = c_new;
+        // DH3 = DH(e_r, e_i) вносится: c3 = HKDF(c2, DH3). Эфемерку мы
+        // породили сами (не low-order), но проверка симметрична и бесплатна.
+        let dh3 = dh::x25519_checked(&e_r_secret, &e_i_public).ok_or(HandshakeError::AuthFailed)?;
+        let c3 = kdf32(&c, &dh3, INFO_MIX_DH3);
 
-        // k3 = DH(e_r, S_i) — доказательство владения статическим ключом
-        let k3 = kdf32(
-            &c,
-            &dh::x25519(&e_r_secret, &initiator_static),
-            INFO_RESP_STATIC,
-        );
+        // DH4 = DH(e_r, S_i) вносится: c4. Тег под k3 — доказательство
+        // владения S_r.priv: без c2 (секрет DH1/DH2) k3 не вывести.
+        let dh4 = dh::x25519_checked(&e_r_secret, &initiator_static)
+            .ok_or(HandshakeError::AuthFailed)?;
+        let c4 = kdf32(&c3, &dh4, INFO_MIX_DH4);
+        let k3 = kdf32(&c4, &dh4, INFO_RESP_STATIC);
         let empty_enc = seal_hs(&k3, &h, b"");
         debug_assert_eq!(empty_enc.len(), TAG_LEN);
         mix_h(&mut h, &empty_enc);
 
         // Транспортные ключи: зеркально инициатору.
-        let (k_t1, k_t2) = derive_direction_keys(&c, &blake2s(b"", INFO_TRANSPORT));
+        let (k_t1, k_t2) = derive_direction_keys(&c4, &blake2s(b"", INFO_TRANSPORT));
         // Соль — свойство ОТПРАВИТЕЛЯ: инициатор шлёт под первой солью,
         // ответчик под второй. Поэтому зеркалим не только ключи, но и
         // соли: иначе каждая сторона расшифровывала бы чужой nonce.
         let (salt_initiator, salt_responder) =
-            TransportKeys::salts_from_seed(blake2s(&c, b"wl-seed"));
+            TransportKeys::salts_from_seed(blake2s(&c4, b"wl-seed"));
 
         let mut msg = Vec::with_capacity(RESPONSE_LEN);
         msg.push(MSG_TYPE_RESPONSE);
@@ -848,5 +928,199 @@ mod tests {
         assert_eq!(pending.aead, AeadKind::Aes256Gcm);
         let (_, rk) = resp.create_response(pending, 2).unwrap();
         assert_eq!(rk.aead, AeadKind::Aes256Gcm);
+    }
+
+    #[test]
+    fn forged_response_from_outsider_is_rejected() {
+        // Внешний ревью нашёл подделку: оба DH ветки Response вычислимы
+        // из публичных ключей, и до внесения DH в chaining key атакующий
+        // строил валидный Response без S_r.priv. Регрессия: атакующий,
+        // знающий ВСЁ публичное и владеющий формулой расписания, но не
+        // имеющий c2 (секрет DH1/DH2), обязан отвергаться.
+        let (i_static, _) = dh::generate_keypair();
+        let (r_static, r_public) = dh::generate_keypair();
+        let i_public = dh::public_key(&i_static);
+        let mut init = Initiator::new(i_static, r_public, 0x1111, AeadKind::ChaCha20Poly1305);
+        let init_msg = init.create_init(1).unwrap();
+
+        // Лучший ответ атакующего: честная эфемерка, цепочка по формуле
+        // от нулевого c2 (реальный c2 ему недоступен — DH1/DH2 секретны).
+        let (_, e_r_att) = dh::generate_keypair();
+        let e_i_public: [u8; 32] = init_msg[8..40].try_into().unwrap();
+        let mut h = blake2s(b"", &[blake2s(b"", CONSTRUCTION).as_slice(), IDENTIFIER].concat());
+        for chunk in [
+            e_i_public.as_slice(),
+            &init_msg[40..89],
+            &init_msg[89..113],
+            e_r_att.as_slice(),
+        ] {
+            mix_h(&mut h, chunk);
+        }
+        let dh_att = dh::x25519(&StaticSecret::from([0u8; 32]), &e_i_public);
+        let c_att = kdf32(
+            &kdf32(&[0u8; HASH_LEN], &dh_att, INFO_MIX_DH3),
+            &dh_att,
+            INFO_MIX_DH4,
+        );
+        let k3_att = kdf32(&c_att, &dh_att, INFO_RESP_STATIC);
+        let empty_enc = seal_hs(&k3_att, &h, b"");
+
+        let mut forged = Vec::with_capacity(RESPONSE_LEN);
+        forged.push(MSG_TYPE_RESPONSE);
+        forged.extend_from_slice(&[0u8; 3]);
+        forged.extend_from_slice(&0xDEADu32.to_le_bytes());
+        forged.extend_from_slice(&0x1111u32.to_le_bytes());
+        forged.extend_from_slice(&e_r_att);
+        forged.extend_from_slice(&empty_enc);
+        let m = mac1(&i_public, &forged);
+        forged.extend_from_slice(&m);
+
+        assert_eq!(
+            init.consume_response(&forged),
+            Err(HandshakeError::AuthFailed),
+            "подделка Response без c2 обязана отбрасываться"
+        );
+    }
+
+    #[test]
+    fn timestamp_key_is_fresh_per_handshake() {
+        // Второй ревью: k2 из постоянного static-DH с nonce 0 — повтор
+        // ключа между хендшейками одной пары. Регрессия: enc_ts при
+        // одном и том же timestamp обязан различаться между попытками.
+        let (i_static, _) = dh::generate_keypair();
+        let (_, r_public) = dh::generate_keypair();
+        let mut a1 = Initiator::new(
+            StaticSecret::from(i_static.to_bytes()),
+            r_public,
+            1,
+            AeadKind::ChaCha20Poly1305,
+        );
+        let mut a2 = Initiator::new(
+            StaticSecret::from(i_static.to_bytes()),
+            r_public,
+            2,
+            AeadKind::ChaCha20Poly1305,
+        );
+        let m1 = a1.create_init(123_456).unwrap();
+        let m2 = a2.create_init(123_456).unwrap();
+        assert_ne!(
+            &m1[89..113],
+            &m2[89..113],
+            "одинаковый (ключ, nonce) на одинаковый timestamp — повтор ключа; должен быть свежий k2"
+        );
+    }
+
+    #[test]
+    fn low_order_ephemeral_is_rejected_before_decryption() {
+        // Нулевой публичный ключ из сети — low-order точка: DH даёт
+        // нулевой секрет. mac1 атакующий вычислит (ключ публичный),
+        // поэтому отбраковка обязана случиться на x25519_checked.
+        let (r_static, r_public) = dh::generate_keypair();
+        let mut resp = Responder::new(r_static);
+
+        let mut msg = vec![0u8; INIT_LEN];
+        msg[0] = MSG_TYPE_INIT;
+        msg[4..8].copy_from_slice(&0x77u32.to_le_bytes());
+        // e_i.pub = [0; 32] — классическая low-order точка.
+        msg[8..40].copy_from_slice(&[0u8; 32]);
+        let m = mac1(&r_public, &msg[..INIT_MAC1_OFFSET]);
+        msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + 16].copy_from_slice(&m);
+
+        assert!(
+            matches!(resp.accept_init(&msg), Err(HandshakeError::AuthFailed)),
+            "low-order эфемерка обязана отбраковаться до расшифровки"
+        );
+    }
+
+    #[test]
+    fn allowlist_rejects_unknown_initiator() {
+        let (i_static, _) = dh::generate_keypair();
+        let (r_static, r_public) = dh::generate_keypair();
+        let mut resp = Responder::new(r_static);
+        let (friend_static, _) = dh::generate_keypair();
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert(dh::public_key(&friend_static));
+        resp.set_allowed_peers(allowed);
+
+        let mut stranger = Initiator::new(i_static, r_public, 1, AeadKind::ChaCha20Poly1305);
+        assert!(
+            matches!(
+                resp.accept_init(&stranger.create_init(1).unwrap()),
+                Err(HandshakeError::AuthFailed)
+            ),
+            "пир вне allowlist обязан отвергаться после расшифровки"
+        );
+
+        let mut friend = Initiator::new(friend_static, r_public, 2, AeadKind::ChaCha20Poly1305);
+        assert!(resp.accept_init(&friend.create_init(2).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn replay_table_is_bounded() {
+        let (r_static, r_public) = dh::generate_keypair();
+        let mut resp = Responder::new(r_static);
+        resp.set_max_tracked_peers(2);
+
+        for seed in 1..=5u8 {
+            let mut init = Initiator::new(
+                StaticSecret::from([seed; 32]),
+                r_public,
+                seed as u32,
+                AeadKind::ChaCha20Poly1305,
+            );
+            let ts = 1_000 + seed as u64;
+            assert!(
+                resp.accept_init(&init.create_init(ts).unwrap()).is_ok(),
+                "пир {seed} обязан пройти: таблица чистится, а не ломается"
+            );
+        }
+        // Строгость timestamp сохраняется и после сброса таблицы.
+        let mut again = Initiator::new(
+            StaticSecret::from([5u8; 32]),
+            r_public,
+            5,
+            AeadKind::ChaCha20Poly1305,
+        );
+        assert!(matches!(
+            resp.accept_init(&again.create_init(1_005).unwrap()),
+            Err(HandshakeError::Replay)
+        ));
+    }
+
+    #[test]
+    fn x25519_checked_rejects_low_order_points() {
+        use wirelite_crypto::dh::x25519_checked;
+        let secret = StaticSecret::from([9u8; 32]);
+        // Нулевой публичный ключ и код точки порядка 1: оба дают
+        // нулевой DH.
+        for bad in [[0u8; 32], {
+            let mut p = [0u8; 32];
+            p[0] = 1;
+            p
+        }] {
+            let point = bad;
+            assert!(
+                x25519_checked(&secret, &point).is_none(),
+                "low-order точка обязана отбраковываться"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_reply_for_other_initiator_is_rejected_by_index() {
+        let (_r_static, r_public) = dh::generate_keypair();
+        let checker = CookieChecker::new(r_public);
+        let mut generator = CookieGenerator::new(&r_public);
+        let msg = vec![1u8; INIT_LEN]; // структура не важна, важна длина
+        let src: std::net::SocketAddr = "10.1.2.3:1000".parse().unwrap();
+        let reply = checker.create_reply(&msg, 42, &src).unwrap();
+        let mut mac1b = [0u8; MAC2_LEN];
+        mac1b.copy_from_slice(&msg[INIT_MAC1_OFFSET..INIT_MAC1_OFFSET + MAC2_LEN]);
+        generator.note_mac1(mac1b);
+        assert_eq!(
+            generator.consume_reply(&reply, 43),
+            Err(HandshakeError::AuthFailed),
+            "CookieReply с чужим receiver_idx обязан отсекаться"
+        );
     }
 }
