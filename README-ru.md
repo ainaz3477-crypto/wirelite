@@ -1,5 +1,7 @@
 # WireLite
 
+[![CI](https://github.com/ainaz3477-crypto/wirelite/actions/workflows/ci.yml/badge.svg)](https://github.com/ainaz3477-crypto/wirelite/actions/workflows/ci.yml)
+
 *English version: [`README.md`](README.md)*
 
 > ## Состояние: датапайн и хендшейк работают на проводе, демона нет.

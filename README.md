@@ -1,5 +1,7 @@
 # WireLite
 
+[![CI](https://github.com/ainaz3477-crypto/wirelite/actions/workflows/ci.yml/badge.svg)](https://github.com/ainaz3477-crypto/wirelite/actions/workflows/ci.yml)
+
 *Русская версия: [`README-ru.md`](README-ru.md)*
 
 > ## Status: data plane and handshake work over the wire, no daemon yet.
